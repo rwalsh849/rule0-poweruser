@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.1 (2026-12-26)
+
+Drop-in patch release fixing `upsert_session()` matching-SHA `eval_overlay` preservation and `no_sdid` `.agents/rule0.json` holdout merging (`#6`), migrating the Level-3 Antigravity `start-sdlc-session` skill from `rule0` (`rwalsh849/rule0#287`), publishing the anonymized 64-run SDID causal ablation report, and adding quality-first routing guidance.
+
+### Fixed
+- **SQLite `eval_overlay` Upsert & `no_sdid` `.agents/rule0.json` Holdout Merge (`poweruser/subagent_stats.py`, `benchmarks/eval_effort_harness.py`, `tests/test_sdid_ablation.py` — PR #7, closes #6):**
+  - Updated `upsert_session()` to compare incoming non-null overlay fields against existing rows on matching `transcript_sha256` with explicit `_SOURCE_KIND_PRIORITY` (`live_sync < live_hook < benchmark_eval < benchmark_ablation`), ensuring live-hook rows are cleanly enriched by benchmark overlays without ever being downgraded by subsequent `live_sync` rescans.
+  - Updated `evaluate_holdout()` in `no_sdid` mode to deep-merge only the candidate's JSON delta on `.agents/rule0.json` relative to `sandbox_base_commit` onto `base_commit`'s unstripped config when `strip_sdid_surface()` causes a patch context conflict (failing closed on any other conflict or malformed JSON).
+
+### Added & Updated
+- **Migrated Level-3 Antigravity Skill (`adapters/antigravity/skills/start-sdlc-session/SKILL.md`, `README.md` — PR #11, companion to `rwalsh849/rule0#287`):**
+  - Moved the Level-3 `/swarm` rolling-train adapter skill into `rule0-poweruser` alongside `queue`, `train`, `worktree`, `bootstrap`, and `quota-audit`.
+- **Anonymized 64-Run SDID Ablation Report & Quality-First Routing Guidance (`benchmarks/reports/sdid_ablation_v1_*`, `standards/SUBAGENT_MODEL_ROUTING.md`, `skills/subagent-routing/SKILL.md`, `benchmarks/README.md`, `README.md` — PR #8, PR #10):**
+  - Published the strictly anonymized, leak-checked 64-run (`32`-pair, `0`-leak) SDID causal ablation dataset and report alongside the 144-run effort benchmark, updated routing guidance (always pre-surface `--context-for`, pair `Carbon High` with SDID, keep `Helium Low` off `M`+ implementation), and documented the public-contract holdout test rule.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.0` → `0.2.1`):** Zero breaking CLI, SQLite schema, or config changes.
+- Operators referencing `adapters/antigravity/skills/start-sdlc-session/SKILL.md` from `rule0` should point to `rule0-poweruser/adapters/antigravity/skills/start-sdlc-session/SKILL.md`.
+- Upgrade via `pip install -U "rule0-poweruser==0.2.1"` (or `pip install -U "rule0[poweruser]==2.1.2" "rule0-poweruser>=0.2.1"`).
+
 ## 0.2.0 (2026-12-26)
 
 Dogfooded SDID self-spec (`spec/`) with CI/release spec gates, airtight SDID causal ablation mode with paired analyzer & SQLite telemetry columns, and pre-release fail-closed config/ablation hardening.
