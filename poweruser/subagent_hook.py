@@ -1,6 +1,6 @@
 """Non-blocking Antigravity lifecycle hook for continuous subagent telemetry logging.
 
-Designed for `SubagentStop`, `Stop`, or `SessionEnd` hooks:
+Designed for Antigravity's `Stop` lifecycle hook (optional):
   - Reads optional JSON hook payload from stdin.
   - Resolves the SQLite DB path via `--db-path`, `RULE0_POWERUSER_SUBAGENT_DB`,
     `.agents/poweruser.json` / `.agents/rule0.json`, or `~/.local/share/rule0-poweruser/subagent_stats.sqlite`.

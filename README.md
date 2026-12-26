@@ -51,11 +51,63 @@ Existing `.agents/rule0.json` (`queue`, `train`, `worktree`, `spec`) configurati
 
 ## Continuous Auto-Logging Hook (Optional)
 
-Continuous subagent telemetry is **completely opt-in** — no hook is required to use `poweruser` (`queue`, `train`, `worktree`, `bootstrap`, `quota-audit`, `route`, or manual `poweruser subagent-sync` all work standalone). When you want automatic capture on every Antigravity turn, pick whichever scope fits your workflow:
+Continuous subagent telemetry is **completely opt-in** — no hook is required to use `poweruser` (`queue`, `train`, `worktree`, `bootstrap`, `quota-audit`, `route`, `subagent-report`, and manual `poweruser subagent-sync` all work standalone).
 
-1. **Per-repo / workspace (`.agents/hooks.json`):** Copy `adapters/antigravity/hooks.json` into a single repo's `.agents/hooks.json` (can be committed for a team). Optionally set `"subagent_stats": {"db_path": "..."}` in `.agents/poweruser.json`.
-2. **Global machine-local (`~/.gemini/config/hooks.json`):** Add the `Stop` hook once in `~/.gemini/config/hooks.json` (pointing `--db-path` or `RULE0_POWERUSER_SUBAGENT_DB` at your personal SQLite file) to aggregate subagent telemetry across *all* repositories without touching any repo's `.agents/` folder.
-3. **Antigravity plugin (`adapters/antigravity/`):** Load `adapters/antigravity/plugin.json` as an Antigravity plugin bundle.
-4. **Zero hooks (manual / cron):** Run `poweruser subagent-sync` on demand or on a schedule to ingest completed transcripts idempotently.
+If you use Antigravity and want automatic capture on every turn, choose **one** of the four options below. Antigravity merges `hooks.json` handlers across scopes (workspace, plugin, and global), so enable only **one** hook scope to avoid running `poweruser-subagent-hook` twice on the same turn (although SQLite upserts are idempotent by `conversation_id`, running once is faster).
 
-In all modes, `poweruser-subagent-hook` is strictly **fail-open** (always emits `{"continue": true}`, exits `0`, respects `RULE0_POWERUSER_SUBAGENT_DB`, and cleanly skips detached `/Volumes/*` external drives).
+### Option 1 — Per-Repo / Workspace (`.agents/hooks.json`)
+Best for team-shareable, repository-scoped telemetry. Copy `adapters/antigravity/hooks.json` into `<repo>/.agents/hooks.json`:
+
+```json
+{
+  "rule0-poweruser-subagent-telemetry": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "poweruser-subagent-hook || python3 -m poweruser.subagent_hook",
+        "timeout": 15
+      }
+    ]
+  }
+}
+```
+
+Optionally configure a repo-specific DB path in `<repo>/.agents/poweruser.json`:
+```json
+{
+  "subagent_stats": {
+    "db_path": ".agents/subagent_stats.sqlite"
+  }
+}
+```
+*(Remember to add `.agents/subagent_stats.sqlite*` to `.gitignore` if storing locally inside a repo.)*
+
+### Option 2 — Global Machine-Local (`~/.gemini/config/hooks.json`)
+Best for aggregating subagent telemetry across **all** repositories into one personal SQLite database without adding `.agents/hooks.json` to any repo or exposing personal/external-volume paths in Git:
+
+```json
+{
+  "rule0-poweruser-subagent-telemetry": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/path/to/venv/bin/poweruser-subagent-hook --db-path /path/to/subagent_stats.sqlite",
+        "timeout": 15
+      }
+    ]
+  }
+}
+```
+*(Or omit `--db-path` and set `export RULE0_POWERUSER_SUBAGENT_DB="/path/to/subagent_stats.sqlite"` in your shell profile; default path is `~/.local/share/rule0-poweruser/subagent_stats.sqlite`.)*
+
+### Option 3 — Antigravity Plugin Bundle (`adapters/antigravity/`)
+Best if you manage Antigravity extensions via plugins. Load `adapters/antigravity/plugin.json` (which bundles `adapters/antigravity/hooks.json`) as a single enable/disable unit in Antigravity, and optionally set `RULE0_POWERUSER_SUBAGENT_DB` to override the default SQLite path.
+
+### Option 4 — Zero Hooks (Manual or Scheduled `poweruser subagent-sync`)
+Best if you prefer zero harness hooks or use another coding-agent harness. Run `poweruser subagent-sync` on demand or via `cron` / `launchd` to ingest completed transcripts idempotently:
+
+```bash
+poweruser subagent-sync --db-path /path/to/subagent_stats.sqlite
+```
+
+In all hook modes, `poweruser-subagent-hook` is strictly **fail-open**: it always emits `{"continue": true}`, exits `0`, respects `RULE0_POWERUSER_SUBAGENT_DB`, and cleanly skips detached `/Volumes/*` external drives.

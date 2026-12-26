@@ -22,4 +22,4 @@ Use this skill whenever spawning subagents or deciding whether to escalate a fai
    - Attempt-1 `TestSuiteFailure` → **escalate immediately** (`--attempt1-test-failed` → `gemini-neon (high)`).
    - `[Rule0ThrashAdvisory]` → **hard escalate immediately** (`--thrash`).
 4. **Keep Telemetry Current:**
-   - Ensure `poweruser subagent-sync` (or the `SubagentStop`/`Stop` hook) logs completed sessions into `RULE0_POWERUSER_SUBAGENT_DB` so future model releases and cache-cost changes update empirical rankings automatically.
+   - Ensure `poweruser subagent-sync` (or the optional Antigravity `Stop` hook) logs completed sessions into `RULE0_POWERUSER_SUBAGENT_DB` so future model releases and cache-cost changes update empirical rankings automatically.

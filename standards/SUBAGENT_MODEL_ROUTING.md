@@ -1,7 +1,7 @@
 # Subagent Model & Effort Routing Lookup Table
 
 > **Empirical Evidence Base:** Calibrated from `144` live Gemini subagent sessions (`3,901` turns, `28.5M` uncached input, `481.4M` cached input, `5.4M` output; anonymized dataset in [`benchmarks/reports/issue_276_runs_anonymized.jsonl`](../benchmarks/reports/issue_276_runs_anonymized.jsonl)).
-> **Living Document:** Continuously ingest new sessions via `poweruser subagent-sync` (or the `SubagentStop`/`Stop` hook) into your configured SQLite telemetry DB (`RULE0_POWERUSER_SUBAGENT_DB`) and recompute rankings via `poweruser subagent-report` whenever new models launch or prompt-cache pricing changes.
+> **Living Document:** Continuously ingest new sessions via `poweruser subagent-sync` (or the optional Antigravity `Stop` hook) into your configured SQLite telemetry DB (`RULE0_POWERUSER_SUBAGENT_DB`) and recompute rankings via `poweruser subagent-report` whenever new models launch or prompt-cache pricing changes.
 
 ---
 

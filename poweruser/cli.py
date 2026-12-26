@@ -21,7 +21,7 @@ _SUBCOMMANDS: tuple[tuple[str, str], ...] = (
     ("quota-audit", "Audit Antigravity transcript token quota, context size, and prompt-cache efficiency"),
     ("subagent-sync", "Idempotently ingest Antigravity subagent transcripts into SQLite"),
     ("subagent-report", "Recompute Pareto, cache-TTL, and pricing-profile reports from SQLite"),
-    ("subagent-hook", "Non-blocking Antigravity Stop/SubagentStop hook for continuous telemetry logging"),
+    ("subagent-hook", "Optional non-blocking Antigravity Stop hook for continuous telemetry logging"),
     ("route", "Calculate recommended subagent model & effort tier from empirical rules + SQLite"),
     ("eval-harness", "Run the isolated multi-model & effort-tier benchmark replay harness"),
     ("eval-analyze", "Run statistical ROC-AUC / escalation threshold analysis on benchmark JSONL logs"),
