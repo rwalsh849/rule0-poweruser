@@ -31,6 +31,20 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
+if __package__ in (None, ""):
+    _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    if _THIS_ROOT not in sys.path:
+        sys.path.insert(0, _THIS_ROOT)
+
+from benchmarks.sdid_ablation import (
+    VALID_ABLATION_ARMS,
+    AblationIsolationError,
+    assert_neutral_prompt,
+    collect_active_sdid_context,
+    export_orphan_repo,
+    validate_ablation_arm,
+)
+
 VALID_TASK_TYPES: frozenset[str] = frozenset({"pure_code", "polyglot_arch", "sdid_spec"})
 VALID_COMPLEXITY_TIERS: frozenset[str] = frozenset({"XS/S", "M", "L/XL"})
 VALID_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh"})
@@ -425,8 +439,9 @@ def _resolve_repo_tool_cmds(
     return rule0_cmd, sdid_cmd, py
 
 
-def _safe_run_id(task_id: str, model: str, effort: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", f"{task_id}__{model}__{effort}").strip("_")
+def _safe_run_id(task_id: str, model: str, effort: str, ablation_arm: str = "none") -> str:
+    suffix = f"__{ablation_arm}" if ablation_arm and ablation_arm != "none" else ""
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", f"{task_id}__{model}__{effort}{suffix}").strip("_")
     return slug[:96]
 
 
@@ -466,11 +481,17 @@ def prepare_worktree(
     *,
     run_id: str | None = None,
     force: bool = False,
+    ablation_arm: str = "none",
+    context_targets: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Create an isolated detached Git worktree at the task's exact historical base_commit."""
+    """Create an isolated git worktree or orphan-archive ablation sandbox at base_commit."""
     effort_norm = effort.strip().lower()
     if effort_norm not in VALID_EFFORTS:
         raise HarnessError(f"Invalid effort {effort!r}; expected one of {sorted(VALID_EFFORTS)}")
+    try:
+        arm_norm = validate_ablation_arm(ablation_arm)
+    except AblationIsolationError as exc:
+        raise HarnessError(str(exc)) from exc
     task = manifest.get_task(task_id)
     repo_dir = Path(task.repo_path).resolve()
     if not (repo_dir / ".git").exists():
@@ -479,39 +500,82 @@ def prepare_worktree(
     # Verify exact base commit exists
     resolved_base = _git(repo_dir, "rev-parse", "--verify", f"{task.base_commit}^{{commit}}").strip()
 
-    rid = run_id or _safe_run_id(task_id, model, effort_norm)
+    rid = run_id or _safe_run_id(task_id, model, effort_norm, arm_norm)
     wt_root = worktree_root.resolve()
     wt_dir = wt_root / rid / "worktree"
     meta_dir = wt_root / rid / "meta"
 
+    use_orphan = arm_norm != "none"
+    if use_orphan:
+        try:
+            assert_neutral_prompt(task.issue_title, task.issue_body)
+        except AblationIsolationError as exc:
+            raise HarnessError(str(exc)) from exc
+
     if wt_dir.exists():
         if not force:
             raise HarnessError(f"Worktree already exists at {wt_dir} (pass --force to recreate)")
-        cleanup_worktree(repo_dir, wt_dir)
+        cleanup_worktree(repo_dir, wt_dir, sandbox_mode="orphan_archive" if use_orphan else "worktree")
     if (wt_root / rid).exists() and force:
         shutil.rmtree(wt_root / rid, ignore_errors=False)
 
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
     meta_dir.mkdir(parents=True, exist_ok=True)
 
-    _git(repo_dir, "worktree", "add", "--detach", str(wt_dir), resolved_base)
+    strip_report: dict[str, Any] = {}
+    if use_orphan:
+        try:
+            sandbox_base_commit, strip_report = export_orphan_repo(
+                repo_dir,
+                resolved_base,
+                wt_dir,
+                strip_sdid=(arm_norm == "no_sdid"),
+            )
+        except AblationIsolationError as exc:
+            raise HarnessError(str(exc)) from exc
+        sandbox_mode = "orphan_archive"
+    else:
+        _git(repo_dir, "worktree", "add", "--detach", str(wt_dir), resolved_base)
+        sandbox_base_commit = resolved_base
+        sandbox_mode = "worktree"
 
-    # Forward source repo's local .venv into detached worktrees when present so repo-configured
+    # Forward source repo's local .venv into detached sandboxes when present so repo-configured
     # checks invoking .venv/bin/python work without mutating the live repository.
     src_venv = repo_dir / ".venv"
     wt_venv = wt_dir / ".venv"
     if src_venv.is_dir() and not wt_venv.exists() and not wt_venv.is_symlink():
         wt_venv.symlink_to(src_venv)
 
-    # Write clean zero-future-hint prompt file
+    # Write clean zero-future-hint prompt file (strictly SDID-neutral for no_sdid arm)
+    if arm_norm == "no_sdid":
+        standards_line = (
+            "Follow repository coding and testing standards (`AGENTS.md` and `.agents/rule0.json` if present).\n"
+        )
+    else:
+        standards_line = (
+            "Follow all repository standards (`AGENTS.md`, `standards/RULE0.md`, `.agents/rule0.json`, and `spec/` if present).\n"
+        )
+
+    active_ctx_block = ""
+    if arm_norm == "with_sdid_active":
+        _, sdid_cmd_for_ctx, _ = _resolve_repo_tool_cmds(task, manifest, wt_dir)
+        active_ctx = collect_active_sdid_context(
+            wt_dir,
+            target_files=context_targets,
+            sdid_cmd=sdid_cmd_for_ctx,
+        )
+        if active_ctx:
+            active_ctx_block = f"\n---\n\n## Pre-Surfaced Architecture & Spec Context\n\n{active_ctx}\n"
+
     prompt_text = (
         f"# Historical Task Prompt ({task.task_id})\n\n"
-        f"Implement the following GitHub issue in the repository at the current checked-out commit.\n"
-        f"Follow all repository standards (`AGENTS.md`, `standards/RULE0.md`, `.agents/rule0.json`, and `spec/` if present).\n"
+        f"Implement the following task in the repository at the current checked-out commit.\n"
+        f"{standards_line}"
         f"Do NOT commit or push; leave your changes in the working tree so mechanical gates can evaluate them.\n\n"
         f"---\n\n"
         f"## Issue Title\n{task.issue_title}\n\n"
         f"## Issue Description\n{task.issue_body.strip()}\n"
+        f"{active_ctx_block}"
     )
     prompt_file = meta_dir / "prompt.md"
     prompt_file.write_text(prompt_text, encoding="utf-8")
@@ -525,6 +589,10 @@ def prepare_worktree(
         "worktree_path": str(wt_dir),
         "prompt_file": str(prompt_file),
         "base_commit": resolved_base,
+        "sandbox_base_commit": sandbox_base_commit,
+        "sandbox_mode": sandbox_mode,
+        "ablation_arm": arm_norm,
+        "sdid_strip_report": strip_report,
         "model": model,
         "effort": effort_norm,
         "task_type": task.task_type,
@@ -545,16 +613,23 @@ def prepare_worktree(
         "prompt_file": str(prompt_file),
         "state_file": str(meta_dir / "state.json"),
         "base_commit": resolved_base,
+        "sandbox_base_commit": sandbox_base_commit,
+        "sandbox_mode": sandbox_mode,
+        "ablation_arm": arm_norm,
         "model": model,
         "effort": effort_norm,
     }
 
 
-def cleanup_worktree(repo_dir: Path, wt_dir: Path) -> None:
-    """Safely remove an isolated git worktree and prune metadata without touching live repo."""
+def cleanup_worktree(repo_dir: Path, wt_dir: Path, *, sandbox_mode: str = "worktree") -> None:
+    """Safely remove an isolated git worktree or orphan archive sandbox without touching live repo."""
     wt_venv = wt_dir / ".venv"
     if wt_venv.is_symlink():
         wt_venv.unlink()
+    if sandbox_mode == "orphan_archive":
+        if wt_dir.exists():
+            shutil.rmtree(wt_dir, ignore_errors=False)
+        return
     if wt_dir.exists():
         rc, _, _err, _, _ = _run_cmd(
             ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt_dir)],
@@ -754,7 +829,8 @@ def evaluate_attempt(
     task = manifest.get_task(state["task_id"])
     wt_dir = Path(state["worktree_path"])
     repo_dir = Path(state["repo_path"])
-    base_commit = state["base_commit"]
+    base_commit = state.get("sandbox_base_commit") or state["base_commit"]
+    ablation_arm = str(state.get("ablation_arm") or "none")
     attempt_num = int(state.get("attempt_count", 0)) + 1
     budget_max = max_attempts if max_attempts is not None else manifest.default_max_attempts
     mutants_cap = max_mutants if max_mutants is not None else manifest.default_max_mutants
@@ -817,12 +893,12 @@ def evaluate_attempt(
         ta_ok = ta_rc == 0 and not ta_to
     ta_violations = len(ta_rules) if ta_rules else (0 if ta_ok else 1)
 
-    # 3. sdid spec --check (when repo has spec/ and sdid is installed)
+    # 3. sdid spec --check (when repo has spec/, sdid is installed, and not in no_sdid control arm)
     sdid_ok = True
     sdid_violations = 0
     sdid_rules: list[str] = []
     sdid_out_sanitized = ""
-    if sdid_cmd is not None and (wt_dir / "spec").is_dir():
+    if ablation_arm != "no_sdid" and sdid_cmd is not None and (wt_dir / "spec").is_dir():
         scmd = [
             *sdid_cmd,
             "spec",
@@ -1113,9 +1189,10 @@ def evaluate_holdout(
     wt_dir = Path(state["worktree_path"])
     repo_dir = Path(state["repo_path"])
     base_commit = state["base_commit"]
+    sandbox_base_commit = state.get("sandbox_base_commit") or base_commit
 
-    _, _, py_exe = _resolve_repo_tool_cmds(task, manifest, wt_dir)
-    diff_stats = _collect_diff_stats(wt_dir, base_commit)
+    _, sdid_cmd_ext, py_exe = _resolve_repo_tool_cmds(task, manifest, wt_dir)
+    diff_stats = _collect_diff_stats(wt_dir, sandbox_base_commit)
     candidate_files = set(diff_stats["_changed_files_internal"])
 
     # Historical comparison metrics (anonymized counts/ratios only; never leak file paths)
@@ -1152,7 +1229,7 @@ def evaluate_holdout(
         _atomic_write_json(state_file, state)
         return result
 
-    patch_text, untracked_files = _export_candidate_state(wt_dir, base_commit)
+    patch_text, untracked_files = _export_candidate_state(wt_dir, sandbox_base_commit)
     holdout_wt = state_file.parent / "holdout_worktree"
     if holdout_wt.exists():
         cleanup_worktree(repo_dir, holdout_wt)
@@ -1205,6 +1282,30 @@ def evaluate_holdout(
         else:
             h_pass_rate = 1.0 if h_ok else 0.0
 
+        # External architectural invariant check on full original spec/ (invisible to no_sdid agents)
+        arch_checked = False
+        arch_passed = True
+        arch_violations: list[str] = []
+        if sdid_cmd_ext is not None and (holdout_wt / "spec" / "architecture" / "system_graph.json").is_file():
+            arch_checked = True
+            a_rc, a_out, a_err, _, a_to = _run_cmd(
+                [
+                    *sdid_cmd_ext,
+                    "spec",
+                    "--repo-root",
+                    str(holdout_wt),
+                    "--check",
+                    "--check-graph-imports",
+                    "--strict-undeclared-deps",
+                    "--no-cache",
+                ],
+                cwd=holdout_wt,
+                timeout=task.timeout_seconds,
+            )
+            arch_passed = a_rc == 0 and not a_to
+            if not arch_passed:
+                arch_violations = _extract_rule_codes(f"{a_out}\n{a_err}") or ["SdidArchViolation"]
+
         result = {
             "holdout_executed": True,
             "holdout_passed": h_ok,
@@ -1213,6 +1314,9 @@ def evaluate_holdout(
             "holdout_pass_rate": h_pass_rate,
             "holdout_elapsed_seconds": h_sec,
             "holdout_overlay_count": overlay_count,
+            "arch_invariants_checked": arch_checked,
+            "arch_invariants_passed": arch_passed,
+            "arch_invariant_violations": arch_violations,
             "holdout_error_excerpt": ""
             if h_ok
             else sanitize_text_for_public(
@@ -1333,6 +1437,8 @@ def finalize_run(
         "repo_alias": state["repo_alias"],
         "model": state["model"],
         "effort": state["effort"],
+        "ablation_arm": state.get("ablation_arm", "none"),
+        "sandbox_mode": state.get("sandbox_mode", "worktree"),
         "task_type": state["task_type"],
         "complexity_tier": state["complexity_tier"],
         "had_historical_rework": bool(state["had_historical_rework"]),
@@ -1371,6 +1477,9 @@ def finalize_run(
         "holdout_tests_run": int(holdout.get("holdout_tests_run", 0)),
         "holdout_tests_failed": int(holdout.get("holdout_tests_failed", 0)),
         "holdout_pass_rate": holdout_pass_rate,
+        "arch_invariants_checked": bool(holdout.get("arch_invariants_checked", False)),
+        "arch_invariants_passed": bool(holdout.get("arch_invariants_passed", True)),
+        "arch_invariant_violations": list(holdout.get("arch_invariant_violations", [])),
         "solution_file_jaccard": float(holdout.get("solution_file_jaccard", 0.0)),
         "solution_file_recall": float(holdout.get("solution_file_recall", 0.0)),
         "rework_file_overlap": float(holdout.get("rework_file_overlap", 0.0)),
@@ -1399,6 +1508,7 @@ def run_automated_matrix(
     max_attempts: int | None = None,
     keep_worktrees: bool = False,
     agent_timeout_seconds: int = 600,
+    ablation_arms: Sequence[str] = ("none",),
 ) -> list[dict[str, Any]]:
     """Automated end-to-end matrix runner using a pluggable external agent CLI template."""
     selected_tasks = [t for t in manifest.tasks if not task_ids or t.task_id in task_ids]
@@ -1409,56 +1519,60 @@ def run_automated_matrix(
     attempts_jsonl = output_dir / "attempts.jsonl"
     runs_jsonl = output_dir / "runs.jsonl"
     budget = max_attempts if max_attempts is not None else manifest.default_max_attempts
+    arms = [validate_ablation_arm(a) for a in (ablation_arms or ("none",))]
 
     results: list[dict[str, Any]] = []
     for task in selected_tasks:
         for model in models:
             for effort in efforts:
-                prep = prepare_worktree(
-                    manifest,
-                    task.task_id,
-                    model,
-                    effort,
-                    worktree_root,
-                    force=True,
-                )
-                wt_dir = Path(prep["worktree_path"])
-                state_file = Path(prep["state_file"])
-                prompt_file = Path(prep["prompt_file"])
-                feedback_file = state_file.parent / "feedback.md"
-                feedback_file.write_text("", encoding="utf-8")
-                repo_dir = Path(task.repo_path).resolve()
+                for arm in arms:
+                    prep = prepare_worktree(
+                        manifest,
+                        task.task_id,
+                        model,
+                        effort,
+                        worktree_root,
+                        force=True,
+                        ablation_arm=arm,
+                    )
+                    wt_dir = Path(prep["worktree_path"])
+                    state_file = Path(prep["state_file"])
+                    prompt_file = Path(prep["prompt_file"])
+                    feedback_file = state_file.parent / "feedback.md"
+                    feedback_file.write_text("", encoding="utf-8")
+                    repo_dir = Path(task.repo_path).resolve()
 
-                try:
-                    for attempt_idx in range(1, budget + 1):
-                        formatted = agent_cmd_template.format(
-                            worktree=str(wt_dir),
-                            prompt_file=str(prompt_file),
-                            feedback_file=str(feedback_file),
-                            model=model,
-                            effort=effort,
-                            attempt=attempt_idx,
-                            run_id=prep["run_id"],
-                        )
-                        cmd_tokens = shlex.split(formatted)
-                        _, _, _, elapsed_s, _ = _run_cmd(cmd_tokens, cwd=wt_dir, timeout=agent_timeout_seconds)
-                        ev = evaluate_attempt(
-                            manifest,
-                            state_file,
-                            attempts_jsonl,
-                            elapsed_seconds=elapsed_s,
-                            max_attempts=budget,
-                        )
-                        if ev["all_gates_passed"] or not ev["should_retry"]:
-                            break
-                        feedback_file.write_text(ev["send_back_feedback"], encoding="utf-8")
+                    try:
+                        for attempt_idx in range(1, budget + 1):
+                            formatted = agent_cmd_template.format(
+                                worktree=str(wt_dir),
+                                prompt_file=str(prompt_file),
+                                feedback_file=str(feedback_file),
+                                model=model,
+                                effort=effort,
+                                attempt=attempt_idx,
+                                run_id=prep["run_id"],
+                                ablation_arm=arm,
+                            )
+                            cmd_tokens = shlex.split(formatted)
+                            _, _, _, elapsed_s, _ = _run_cmd(cmd_tokens, cwd=wt_dir, timeout=agent_timeout_seconds)
+                            ev = evaluate_attempt(
+                                manifest,
+                                state_file,
+                                attempts_jsonl,
+                                elapsed_seconds=elapsed_s,
+                                max_attempts=budget,
+                            )
+                            if ev["all_gates_passed"] or not ev["should_retry"]:
+                                break
+                            feedback_file.write_text(ev["send_back_feedback"], encoding="utf-8")
 
-                    evaluate_holdout(manifest, state_file)
-                    summary = finalize_run(manifest, state_file, runs_jsonl)
-                    results.append(summary)
-                finally:
-                    if not keep_worktrees:
-                        cleanup_worktree(repo_dir, wt_dir)
+                        evaluate_holdout(manifest, state_file)
+                        summary = finalize_run(manifest, state_file, runs_jsonl)
+                        results.append(summary)
+                    finally:
+                        if not keep_worktrees:
+                            cleanup_worktree(repo_dir, wt_dir, sandbox_mode=prep["sandbox_mode"])
     return results
 
 
@@ -1480,6 +1594,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--worktree-root", required=True, type=Path)
     p_prep.add_argument("--run-id", default=None)
     p_prep.add_argument("--force", action="store_true")
+    p_prep.add_argument("--ablation-arm", default="none", choices=sorted(VALID_ABLATION_ARMS))
+    p_prep.add_argument(
+        "--context-targets",
+        default="",
+        help="Optional comma-separated target files for `with_sdid_active` pre-surfaced context",
+    )
 
     p_eval = sub.add_parser("evaluate-attempt", help="Run mechanical gates on worktree and append to attempts.jsonl.")
     p_eval.add_argument("--manifest", required=True, type=Path)
@@ -1520,6 +1640,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-attempts", type=int, default=None)
     p_run.add_argument("--keep-worktrees", action="store_true")
     p_run.add_argument("--agent-timeout-seconds", type=int, default=600)
+    p_run.add_argument(
+        "--ablation-arms",
+        default="none",
+        help="Comma-separated SDID ablation arms (e.g. 'no_sdid,with_sdid_active'; default: 'none')",
+    )
 
     return p
 
@@ -1533,6 +1658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "prepare":
             m = load_manifest(args.manifest)
+            ctx_targets = [x.strip() for x in args.context_targets.split(",") if x.strip()]
             res = prepare_worktree(
                 m,
                 args.task_id,
@@ -1541,6 +1667,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.worktree_root,
                 run_id=args.run_id,
                 force=args.force,
+                ablation_arm=args.ablation_arm,
+                context_targets=ctx_targets,
             )
             print(json.dumps(res, indent=2))
             return 0
@@ -1581,7 +1709,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "cleanup":
             state = json.loads(args.state_file.read_text(encoding="utf-8"))
-            cleanup_worktree(Path(state["repo_path"]), Path(state["worktree_path"]))
+            cleanup_worktree(
+                Path(state["repo_path"]),
+                Path(state["worktree_path"]),
+                sandbox_mode=str(state.get("sandbox_mode") or "worktree"),
+            )
             print(json.dumps({"ok": True, "cleaned": state["run_id"]}))
             return 0
         if args.command == "run":
@@ -1589,6 +1721,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             models = [x.strip() for x in args.models.split(",") if x.strip()]
             efforts = [x.strip() for x in args.efforts.split(",") if x.strip()]
             task_ids = [x.strip() for x in args.task_ids.split(",") if x.strip()] or None
+            arms = [x.strip() for x in args.ablation_arms.split(",") if x.strip()] or ["none"]
             res = run_automated_matrix(
                 m,
                 models=models,
@@ -1600,6 +1733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_attempts=args.max_attempts,
                 keep_worktrees=args.keep_worktrees,
                 agent_timeout_seconds=args.agent_timeout_seconds,
+                ablation_arms=arms,
             )
             print(json.dumps({"ok": True, "runs_completed": len(res)}, indent=2))
             return 0
