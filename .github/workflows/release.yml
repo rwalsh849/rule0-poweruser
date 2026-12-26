@@ -55,13 +55,20 @@ jobs:
           print(f"OK: pyproject.toml metadata valid for PyPI ({project.get('name')}=={project.get('version')})")
           PY
 
+      - name: Verify standalone CLI entrypoints (zero dependencies)
+        run: |
+          python3 -m poweruser.cli --help >/dev/null
+          python3 -m poweruser.cli route --complexity M --certainty bounded --json >/dev/null
+
+      - name: Install companion rule0 & rule0-sdid packages
+        run: |
+          python3 -m pip install --no-cache-dir --no-deps --quiet "rule0>=1.6.1" "rule0-sdid>=0.8.0"
+
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -q
 
       - name: Run Rule 0 structural guard
-        run: |
-          python3 -m pip install --no-cache-dir --no-deps --quiet "rule0>=1.6.0"
-          rule0 guard --repo-root . --check --no-cache
+        run: rule0 guard --repo-root . --check --no-cache
 
   release:
     name: Build, Attest & Publish GitHub Release

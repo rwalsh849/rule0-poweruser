@@ -19,16 +19,18 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run unit tests (pure stdlib)
-        run: python3 -m unittest discover -s tests -q
-      - name: Verify CLI entrypoints (standalone, zero dependencies)
+      - name: Verify standalone CLI entrypoints (zero third-party dependencies)
         run: |
           python3 -m poweruser.cli --help >/dev/null
           python3 -m poweruser.cli route --complexity M --certainty bounded --json >/dev/null
           python3 -m poweruser.cli subagent-hook --help >/dev/null
-      - name: Run Rule 0 structural guard & ruff lint
+      - name: Install companion rule0 & rule0-sdid packages + ruff
         run: |
           python3 -m pip install --no-cache-dir --quiet ruff
-          python3 -m pip install --no-cache-dir --no-deps --quiet "rule0>=1.6.0"
+          python3 -m pip install --no-cache-dir --no-deps --quiet "rule0>=1.6.1" "rule0-sdid>=0.8.0"
+      - name: Run full unit test suite (including rule0 & sdid integration tests)
+        run: python3 -m unittest discover -s tests -q
+      - name: Run Rule 0 structural guard & ruff lint
+        run: |
           ruff check --isolated --select E9,F poweruser tests benchmarks
           rule0 guard --repo-root . --check --no-cache
