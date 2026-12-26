@@ -1,6 +1,6 @@
 # Subagent Model & Effort Routing Lookup Table
 
-> **Empirical Evidence Base:** Calibrated from `144` live Gemini subagent sessions (`3,901` turns, `28.5M` uncached input, `481.4M` cached input, `5.4M` output; anonymized dataset in [`benchmarks/reports/issue_276_runs_anonymized.jsonl`](../benchmarks/reports/issue_276_runs_anonymized.jsonl)).
+> **Empirical Evidence Base:** Calibrated from `144` live Gemini effort-tier subagent sessions (`3,901` turns, `28.5M` uncached input, `481.4M` cached input, `5.4M` output; anonymized dataset in [`benchmarks/reports/issue_276_runs_anonymized.jsonl`](../benchmarks/reports/issue_276_runs_anonymized.jsonl)) plus a `64`-run (`32`-pair) airtight SDID causal ablation (`no_sdid` orphan-export vs. `with_sdid_active` across `8` tasks × `4` models/efforts × `4` anonymized repos, `0` out-of-sandbox leak reads).
 > **Living Document:** Continuously ingest new sessions via `poweruser subagent-sync` (or the optional Antigravity `Stop` hook) into your configured SQLite telemetry DB (`RULE0_POWERUSER_SUBAGENT_DB`) and recompute rankings via `poweruser subagent-report` whenever new models launch or prompt-cache pricing changes.
 
 ---
@@ -35,6 +35,14 @@ Pick the first matching row based on **Task Complexity**, **Context Certainty**,
    - `carbon-low` already averages `39.1` turns and `234k` peak context (`83%` 1st-pass green, `0` exhaustions). Upgrading to `carbon-medium`/`high` increased output tokens `2.2×–2.6×` and wall time `2×` for zero accuracy lift on bounded implementation (`83%` 1st-pass, `50%` holdout, `0.791` completeness across all three). Reserve `carbon-high` for unknown-context forensics, architecture, concurrency, and security proofs.
 5. **Avoid `Gemini Hydrogen (Low)` / `(Medium)` for multi-file coding & `>= 5m` interactive chats.**
    - Accounted for `5/8` (`62.5%`) of all gate exhaustions (`33%` 1st-pass green) and suffered a `48%` total `0%`-hit cache-eviction cliff starting at `5.0` minutes.
+6. **Always pre-surface surgical SDID context (`sdid spec --context-for <path>`) — prioritize solution quality over micro-optimizing prompt cost.**
+   - Across `32` matched pairs (`64` runs, `0` leak reads), active SDID context significantly improved file-targeting precision (`solution_file_jaccard`: `0.668 → 0.765`, **`+14.5%`**, sign test `p = 0.0023`) and recall (`0.722 → 0.813`, **`+12.6%`**, `p = 0.0129`), doubled `polyglot_arch` holdout pass rate (`12.5% → 25.0%`), tripled holdout pass rate on schema-contracted API work (`25% → 75%`, `-31.6%` to `-35.1%` BCU, `-37.5%` wall time), and produced **`0` holdout regressions** (`2` SDID-only wins vs. `0` losses). Always attach `sdid spec --context-for` by default (even on smaller issues) to prevent silent contract/file drift, and treat it as mandatory for multi-module, polyglot, and schema-contracted work.
+7. **Never run `Gemini Carbon (High)` "cold" without SDID context — and guard against unsolicited spec churn.**
+   - `Gemini Carbon (High)` received the largest alignment rescue of any model from SDID (`+30.2%` file Jaccard `0.656 → 0.854`, `+23.6%` recall `0.763 → 0.944`, `+12.5 pp` holdout, `-15.2%` pre-edit exploration turns — e.g. `48 → 19` turns on schema-contracted API work, `-10.7%` wall time). Without SDID, `Carbon (High)` tends to over-explore and invent divergent internal structures.
+   - Conversely, when dispatching high-reasoning models (`Carbon High`) with SDID on implementation tasks, explicitly instruct them **not to create unsolicited new `DEC-*` / `CAP-*` spec files** unless the issue requests a spec change (or, if a spec update is required, to complete `verification_tests` and `--compile-index` so `sdid spec --check` stays green).
+8. **Keep `Gemini Helium (Low)` strictly off `M`+ implementation — SDID context cannot substitute for reasoning headroom at `Low` effort.**
+   - Active SDID unlocked Model-Downgrade Equivalence at `Medium` effort (`Hydrogen (Medium) + SDID` matched `Carbon (High) NO_SDID` overall at `3.7×` lower BCU and beat it on schema-contracted work at `5.9×` lower BCU) and strengthened `Neon (High)` as the top overall performer (`37.5%` holdout, `62.5% → 75.0%` gates, `-6.5%` to `-8.2%` BCU, `-7.5%` wall time).
+   - By contrast, `Gemini Helium (Low)` scored `0/8` holdout in both arms and dropped from `75% → 50%` on mechanical gates (`+28.8%` wall time) when absorbing dense spec context on `M`/`L` tasks. Keep `Helium (Low)` strictly on read-only search/exploration and trivial `XS` mechanical edits.
 
 ---
 
