@@ -14,6 +14,7 @@
 1. **Zero Pollution of Live Repositories:** Every replay runs inside an isolated detached `git worktree` checked out at exact `base_commit`, and holdout evaluation runs inside a separate throwaway worktree cleaned up in `finally`.
 2. **Exact Historical Context Replay:** Agents receive only the original pre-issue prompt and repository state at `base_commit` — zero future commits, zero rework hints, and zero holdout test files.
 3. **Fail-Closed Leak Guard:** Both `eval_effort_harness.py` and `eval_effort_analyze.py` refuse to write any public JSONL/JSON/Markdown artifact containing configured `forbidden_leak_tokens`, local host paths, or non-allowlisted GitHub repository URLs.
+4. **Public-Contract Holdout Tests (Anti-Brittleness Rule):** When authoring or curating `holdout_files` for benchmarks or SDID ablation runs, anchor assertions on **public entry points, CLI/HTTP wire payloads, JSON schemas, and observable fail-closed behavior** rather than unpinned private helper names or internal dataclass fields. Empirical ablation runs showed that clean, gate-passing implementations frequently fail historical PR tests solely because those tests import unpinned private symbols — turning a behavioral oracle into a brittle naming check.
 
 ## Quick Usage
 
