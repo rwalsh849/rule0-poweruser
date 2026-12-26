@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rule0-poweruser"
+version = "0.1.0"
+description = "Level-3 multi-worker SDLC orchestration (queue, rolling train, worktree, bootstrap), Antigravity quota auditing, multi-model effort benchmarking, and continuous SQLite subagent telemetry & routing."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [
+    { name = "Richard Walsh" },
+]
+keywords = [
+    "ai-agents",
+    "sdlc",
+    "work-queue",
+    "merge-train",
+    "worktree",
+    "subagent-routing",
+    "telemetry",
+    "rule0",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/rwalsh849/rule0-poweruser"
+Repository = "https://github.com/rwalsh849/rule0-poweruser"
+Documentation = "https://github.com/rwalsh849/rule0-poweruser#readme"
+Issues = "https://github.com/rwalsh849/rule0-poweruser/issues"
+Changelog = "https://github.com/rwalsh849/rule0-poweruser/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+rule0 = ["rule0>=1.6.0"]
+
+[project.scripts]
+poweruser = "poweruser.cli:main"
+poweruser-queue = "poweruser.queue:main"
+poweruser-train = "poweruser.train:main"
+poweruser-worktree = "poweruser.worktree:main"
+poweruser-bootstrap = "poweruser.bootstrap:main"
+poweruser-quota-audit = "poweruser.quota_audit:main"
+poweruser-subagent-stats = "poweruser.subagent_stats:main"
+poweruser-subagent-hook = "poweruser.subagent_hook:main"
+
+[project.entry-points."rule0.plugins"]
+poweruser = "poweruser.rule0_plugin:create_plugin"
+
+[tool.setuptools.packages.find]
+include = ["poweruser*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

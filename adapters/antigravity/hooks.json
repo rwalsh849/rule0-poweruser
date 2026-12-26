@@ -1,0 +1,18 @@
+{
+  "rule0-poweruser-subagent-telemetry": {
+    "SubagentStop": [
+      {
+        "type": "command",
+        "command": "poweruser-subagent-hook || python3 -m poweruser.subagent_hook",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "poweruser-subagent-hook || python3 -m poweruser.subagent_hook",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "repo_name": "rule0-poweruser",
+  "github_repo": "rwalsh849/rule0-poweruser",
+  "queue": {
+    "integration_branch": "integrate/train",
+    "drift_cap_prs": 15,
+    "tracker_backend": "github"
+  },
+  "train": {
+    "base_branch": "integrate/train",
+    "compileall_targets": ["poweruser", "benchmarks"]
+  },
+  "worktree": {
+    "protected_branches": ["main"]
+  },
+  "subagent_stats": {
+    "default_pricing_profile": "2026_q4_standard_5x",
+    "anonymize_repo_names": false,
+    "auto_log_on_hook": true
+  }
+}
