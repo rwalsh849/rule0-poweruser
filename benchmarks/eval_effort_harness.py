@@ -1177,6 +1177,111 @@ def _historical_changed_files(repo_dir: Path, base_commit: str, target_commit: s
     return {line.strip() for line in out.splitlines() if line.strip()}
 
 
+def _diff_json_dicts(base: Mapping[str, Any], updated: Mapping[str, Any]) -> dict[str, Any]:
+    """Return nested dict containing only keys added or modified in ``updated`` vs ``base``."""
+    delta: dict[str, Any] = {}
+    for key, val in updated.items():
+        if key not in base:
+            delta[key] = val
+        elif isinstance(val, Mapping) and isinstance(base[key], Mapping):
+            sub = _diff_json_dicts(base[key], val)
+            if sub:
+                delta[key] = sub
+        elif val != base[key]:
+            delta[key] = val
+    return delta
+
+
+def _deep_merge_json_dicts(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    """Recursively merge ``override`` into ``base`` without clobbering unrelated sibling keys."""
+    merged: dict[str, Any] = dict(base)
+    for key, val in override.items():
+        if isinstance(val, Mapping) and isinstance(merged.get(key), Mapping):
+            merged[key] = _deep_merge_json_dicts(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _apply_candidate_patch_to_holdout(
+    *,
+    holdout_wt: Path,
+    wt_dir: Path,
+    sandbox_base_commit: str,
+    patch_path: Path,
+    ablation_arm: str,
+) -> None:
+    """Apply candidate patch into ``holdout_wt``; fail closed on any conflict.
+
+    In ``no_sdid`` ablation mode, ``strip_sdid_surface()`` mutated ``.agents/rule0.json``
+    inside the orphan sandbox. If the candidate legitimately edited ``.agents/rule0.json``,
+    re-apply the rest of the patch via ``--exclude=.agents/rule0.json`` and deep-merge only
+    the candidate's JSON delta (relative to ``sandbox_base_commit:.agents/rule0.json``) onto
+    the unstripped ``holdout_wt/.agents/rule0.json``.
+    """
+    rc_apply, _, err_apply, _, _ = _run_cmd(
+        ["git", "-C", str(holdout_wt), "apply", "--whitespace=nowarn", str(patch_path)],
+        cwd=holdout_wt,
+        timeout=60,
+    )
+    if rc_apply == 0:
+        return
+
+    rule0_rel = ".agents/rule0.json"
+    holdout_cfg_path = holdout_wt / ".agents" / "rule0.json"
+    cand_cfg_path = wt_dir / ".agents" / "rule0.json"
+    if (
+        ablation_arm != "no_sdid"
+        or rule0_rel not in err_apply
+        or not holdout_cfg_path.is_file()
+        or not cand_cfg_path.is_file()
+    ):
+        raise HarnessError(f"Failed to apply candidate patch into holdout worktree: {err_apply.strip()}")
+
+    rc_retry, _, err_retry, _, _ = _run_cmd(
+        [
+            "git",
+            "-C",
+            str(holdout_wt),
+            "apply",
+            "--whitespace=nowarn",
+            f"--exclude={rule0_rel}",
+            str(patch_path),
+        ],
+        cwd=holdout_wt,
+        timeout=60,
+    )
+    if rc_retry != 0:
+        raise HarnessError(f"Failed to apply candidate patch into holdout worktree: {err_retry.strip()}")
+
+    rc_base, stripped_raw, err_base, _, _ = _run_cmd(
+        ["git", "-C", str(wt_dir), "show", f"{sandbox_base_commit}:{rule0_rel}"],
+        cwd=wt_dir,
+        timeout=30,
+    )
+    if rc_base != 0:
+        raise HarnessError(
+            f"Failed to read stripped {rule0_rel} from {sandbox_base_commit}: {err_base.strip()}"
+        )
+    try:
+        unstripped_cfg = json.loads(holdout_cfg_path.read_text(encoding="utf-8"))
+        stripped_cfg = json.loads(stripped_raw)
+        cand_cfg = json.loads(cand_cfg_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HarnessError(f"Failed to parse {rule0_rel} during no_sdid holdout merge: {exc}") from exc
+
+    if not (
+        isinstance(unstripped_cfg, dict)
+        and isinstance(stripped_cfg, dict)
+        and isinstance(cand_cfg, dict)
+    ):
+        raise HarnessError(f"Expected JSON object in {rule0_rel} during no_sdid holdout merge")
+
+    cand_delta = _diff_json_dicts(stripped_cfg, cand_cfg)
+    merged_cfg = _deep_merge_json_dicts(unstripped_cfg, cand_delta)
+    holdout_cfg_path.write_text(json.dumps(merged_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def evaluate_holdout(
     manifest: BenchmarkManifest,
     state_file: Path,
@@ -1190,6 +1295,7 @@ def evaluate_holdout(
     repo_dir = Path(state["repo_path"])
     base_commit = state["base_commit"]
     sandbox_base_commit = state.get("sandbox_base_commit") or base_commit
+    ablation_arm = str(state.get("ablation_arm") or "default")
 
     _, sdid_cmd_ext, py_exe = _resolve_repo_tool_cmds(task, manifest, wt_dir)
     diff_stats = _collect_diff_stats(wt_dir, sandbox_base_commit)
@@ -1240,13 +1346,13 @@ def evaluate_holdout(
         if patch_text.strip():
             patch_path = state_file.parent / "candidate.patch"
             patch_path.write_text(patch_text, encoding="utf-8")
-            rc_apply, _, err_apply, _, _ = _run_cmd(
-                ["git", "-C", str(holdout_wt), "apply", "--whitespace=nowarn", str(patch_path)],
-                cwd=holdout_wt,
-                timeout=60,
+            _apply_candidate_patch_to_holdout(
+                holdout_wt=holdout_wt,
+                wt_dir=wt_dir,
+                sandbox_base_commit=sandbox_base_commit,
+                patch_path=patch_path,
+                ablation_arm=ablation_arm,
             )
-            if rc_apply != 0:
-                raise HarnessError(f"Failed to apply candidate patch into holdout worktree: {err_apply.strip()}")
         for rel, content_bytes in untracked_files.items():
             dest = holdout_wt / rel
             dest.parent.mkdir(parents=True, exist_ok=True)

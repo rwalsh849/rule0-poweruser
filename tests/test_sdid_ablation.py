@@ -472,6 +472,182 @@ class TestSdidAblationIsolationAndAnalysis(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_upsert_session_applies_eval_overlay_on_matching_sha_and_preserves_source_kind_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "stats.sqlite"
+            cid = "22222222-3333-4444-5555-666666666666"
+            tr_path = Path(td) / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            tr_path.parent.mkdir(parents=True, exist_ok=True)
+            tr_lines = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 4000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 200,
+                    "tool_calls": [{"name": "read_file"}],
+                    "created_at": "2026-12-26T10:00:00Z",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 500,
+                    "cache_read_tokens": 3500,
+                    "output_tokens": 250,
+                    "tool_calls": [{"name": "edit_file"}],
+                    "created_at": "2026-12-26T10:00:10Z",
+                },
+            ]
+            tr_path.write_text("\n".join(json.dumps(x) for x in tr_lines) + "\n", encoding="utf-8")
+
+            # 1) Live hook ingests transcript first with no eval_overlay
+            live_rec = parse_transcript_metrics(tr_path, conversation_id=cid, source_kind="live_hook")
+            assert live_rec is not None
+            conn = open_db(db_path)
+            try:
+                self.assertEqual(upsert_session(conn, live_rec), "inserted")
+                self.assertEqual(upsert_session(conn, live_rec), "unchanged")
+
+                # 2) Same transcript SHA arrives with benchmark_ablation eval_overlay -> MUST update
+                overlay_rec = parse_transcript_metrics(
+                    tr_path,
+                    conversation_id=cid,
+                    source_kind="benchmark_ablation",
+                    repo_alias="repo_1",
+                    eval_overlay={
+                        "run_id": "ab_08__gemini-neon__high__with_sdid_active",
+                        "task_id": "ab_08",
+                        "ablation_arm": "with_sdid_active",
+                        "holdout_passed": True,
+                        "arch_invariants_passed": True,
+                    },
+                )
+                assert overlay_rec is not None
+                self.assertEqual(upsert_session(conn, overlay_rec), "updated")
+                # Repeated identical overlay call is idempotent -> unchanged
+                self.assertEqual(upsert_session(conn, overlay_rec), "unchanged")
+
+                # 3) Subsequent live_sync scan MUST NOT downgrade source_kind or overwrite overlay
+                rescan_rec = parse_transcript_metrics(tr_path, conversation_id=cid, source_kind="live_sync")
+                assert rescan_rec is not None
+                self.assertEqual(upsert_session(conn, rescan_rec), "unchanged")
+                conn.commit()
+
+                row = conn.execute(
+                    "SELECT source_kind, run_id, task_id, ablation_arm, holdout_passed, arch_invariants_passed "
+                    "FROM subagent_sessions WHERE conversation_id = ?",
+                    (cid,),
+                ).fetchone()
+                self.assertEqual(row["source_kind"], "benchmark_ablation")
+                self.assertEqual(row["run_id"], "ab_08__gemini-neon__high__with_sdid_active")
+                self.assertEqual(row["task_id"], "ab_08")
+                self.assertEqual(row["ablation_arm"], "with_sdid_active")
+                self.assertEqual(row["holdout_passed"], 1)
+                self.assertEqual(row["arch_invariants_passed"], 1)
+            finally:
+                conn.close()
+
+    def test_no_sdid_holdout_merges_candidate_rule0_json_delta_and_fails_closed_on_invalid_json(self) -> None:
+        for profile in ("profile_a", "profile_b"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as td_repo, tempfile.TemporaryDirectory() as td_sb:
+                repo_dir = Path(td_repo) / f"repo_{profile}"
+                base_sha, sol_sha = _create_sdid_repo(repo_dir, profile=profile)
+                src_dir = "src" if profile == "profile_a" else "backend/app"
+
+                # Holdout test verifies BOTH candidate's runtime_schema_command addition AND preserved base SDID keys
+                (repo_dir / "tests" / "test_rule0_merge_holdout.py").write_text(
+                    "import json, unittest\n"
+                    "from pathlib import Path\n"
+                    f"from {src_dir.replace('/', '.')}.calc import safe_divide\n\n"
+                    "class TestRule0MergeHoldout(unittest.TestCase):\n"
+                    "    def test_calc_and_merged_rule0_json(self) -> None:\n"
+                    "        with self.assertRaises(ValueError):\n"
+                    "            safe_divide(10, 0)\n"
+                    "        cfg = json.loads(Path('.agents/rule0.json').read_text(encoding='utf-8'))\n"
+                    "        self.assertEqual(cfg['spec']['spec_dir'], 'spec')\n"
+                    "        self.assertEqual(cfg['plugins']['sdid']['spec_dir'], 'spec')\n"
+                    "        self.assertEqual(cfg['plugins']['sdid']['runtime_schema_command'], ['python3', '-c', 'print(1)'])\n"
+                    "        self.assertEqual(cfg['rule0']['plugin_modules'], ['.sdid/sdid/rule0_plugin.py'])\n",
+                    encoding="utf-8",
+                )
+                _git(repo_dir, "add", "tests/test_rule0_merge_holdout.py")
+                _git(repo_dir, "commit", "-q", "-m", "add rule0 merge holdout")
+                holdout_sha = _git(repo_dir, "rev-parse", "HEAD")
+
+                manifest_path = Path(td_sb) / "manifest.json"
+                manifest_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "tasks": [
+                                {
+                                    "task_id": f"T-merge-{profile}",
+                                    "repo_alias": f"repo_{profile}",
+                                    "repo_path": str(repo_dir),
+                                    "base_commit": base_sha,
+                                    "solution_commit": sol_sha,
+                                    "task_type": "polyglot_arch",
+                                    "complexity_tier": "M",
+                                    "had_historical_rework": False,
+                                    "rework_kind": "none",
+                                    "issue_title": "Add runtime schema command and reject zero divisor",
+                                    "issue_body": "Reject zero divisor and export runtime schema command cleanly.",
+                                    "test_cmd": [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q"],
+                                    "holdout_files": [
+                                        {"path": "tests/test_rule0_merge_holdout.py", "ref": holdout_sha}
+                                    ],
+                                    "holdout_test_cmd": [
+                                        sys.executable,
+                                        "-m",
+                                        "unittest",
+                                        "tests/test_rule0_merge_holdout.py",
+                                    ],
+                                    "check_mutation": False,
+                                }
+                            ],
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                manifest = load_manifest(manifest_path)
+                sb_root = Path(td_sb) / "sandboxes"
+                prep = prepare_worktree(
+                    manifest,
+                    f"T-merge-{profile}",
+                    "gemini-neon",
+                    "high",
+                    sb_root,
+                    ablation_arm="no_sdid",
+                    force=True,
+                )
+                wt = Path(prep["worktree_path"])
+                state_file = Path(prep["state_file"])
+                try:
+                    # Candidate edits code AND edits the stripped .agents/rule0.json (would normally conflict on git apply)
+                    (wt / src_dir / "calc.py").write_text(
+                        "def safe_divide(a: float, b: float) -> float:\n"
+                        "    if b == 0:\n"
+                        "        raise ValueError('zero')\n"
+                        "    return a / b\n",
+                        encoding="utf-8",
+                    )
+                    cfg = json.loads((wt / ".agents" / "rule0.json").read_text(encoding="utf-8"))
+                    cfg.setdefault("plugins", {})["sdid"] = {
+                        "runtime_schema_command": ["python3", "-c", "print(1)"]
+                    }
+                    (wt / ".agents" / "rule0.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+                    res = evaluate_holdout(manifest, state_file)
+                    self.assertTrue(res["holdout_passed"], msg=res.get("holdout_error_excerpt"))
+
+                    # Negative fail-closed test: malformed JSON in .agents/rule0.json MUST raise HarnessError
+                    (wt / ".agents" / "rule0.json").write_text("{broken json\n", encoding="utf-8")
+                    with self.assertRaises(HarnessError):
+                        evaluate_holdout(manifest, state_file)
+                finally:
+                    cleanup_worktree(repo_dir, wt, sandbox_mode="orphan_archive")
+
 
 if __name__ == "__main__":
     unittest.main()

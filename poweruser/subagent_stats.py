@@ -610,21 +610,56 @@ _SESSION_COLUMNS: tuple[str, ...] = (
 )
 
 
+_SOURCE_KIND_PRIORITY: dict[str, int] = {
+    "live_sync": 1,
+    "live_hook": 2,
+    "benchmark_eval": 3,
+    "benchmark_ablation": 4,
+}
+
+
+def _resolve_effective_source_kind(existing_kind: str | None, incoming_kind: str | None) -> str | None:
+    if not existing_kind:
+        return incoming_kind
+    if not incoming_kind:
+        return existing_kind
+    if _SOURCE_KIND_PRIORITY.get(existing_kind, 0) > _SOURCE_KIND_PRIORITY.get(incoming_kind, 0):
+        return existing_kind
+    return incoming_kind
+
+
 def upsert_session(conn: sqlite3.Connection, record: Mapping[str, Any]) -> str:
     """Idempotently insert or update a single subagent session row. Returns 'inserted'|'updated'|'unchanged'."""
     cid = str(record["conversation_id"])
     new_sha = record.get("transcript_sha256")
+    col_list = ", ".join(_SESSION_COLUMNS)
     existing = conn.execute(
-        "SELECT transcript_sha256 FROM subagent_sessions WHERE conversation_id = ?",
+        f"SELECT {col_list} FROM subagent_sessions WHERE conversation_id = ?",
         (cid,),
     ).fetchone()
-    if existing is not None and new_sha and existing["transcript_sha256"] == new_sha:
-        return "unchanged"
+
+    merged_record = dict(record)
+    if existing is not None:
+        merged_record["source_kind"] = _resolve_effective_source_kind(
+            existing["source_kind"],
+            merged_record.get("source_kind"),
+        )
+        if new_sha and existing["transcript_sha256"] == new_sha:
+            has_new_metadata = any(
+                merged_record.get(c) is not None and existing[c] != merged_record.get(c)
+                for c in _SESSION_COLUMNS
+                if c not in {"conversation_id", "ingested_at_utc", "transcript_sha256"}
+            )
+            if not has_new_metadata:
+                return "unchanged"
 
     placeholders = ", ".join("?" for _ in _SESSION_COLUMNS)
-    col_list = ", ".join(_SESSION_COLUMNS)
-    updates = ", ".join(f"{c} = COALESCE(excluded.{c}, subagent_sessions.{c})" for c in _SESSION_COLUMNS if c != "conversation_id")
-    values = [record.get(c) for c in _SESSION_COLUMNS]
+    updates = ", ".join(
+        f"{c} = COALESCE(excluded.{c}, subagent_sessions.{c})"
+        for c in _SESSION_COLUMNS
+        if c != "conversation_id"
+    )
+    values = [merged_record.get(c) for c in _SESSION_COLUMNS]
     conn.execute(
         f"INSERT INTO subagent_sessions ({col_list}) VALUES ({placeholders}) "
         f"ON CONFLICT(conversation_id) DO UPDATE SET {updates}",
