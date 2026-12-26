@@ -190,6 +190,37 @@ def _as_str_dict(raw: Any) -> dict[str, str]:
     return {str(k): str(v) for k, v in raw.items()}
 
 
+def _require_bool(raw: Any, field_name: str, default: bool) -> bool:
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ConfigError(f"{field_name} must be a boolean, got {type(raw).__name__}")
+    return raw
+
+
+def _require_int(raw: Any, field_name: str, default: int, *, minimum: int = 0) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ConfigError(f"{field_name} must be an integer, got {type(raw).__name__}")
+    if raw < minimum:
+        raise ConfigError(f"{field_name} must be >= {minimum}, got {raw}")
+    return raw
+
+
+def _validate_pr_refspec_template(raw: Any) -> str:
+    if raw is None:
+        return "pull/{pr}/head"
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError("train.pr_refspec_template must be a non-empty string")
+    tmpl = raw.strip()
+    if "{pr}" not in tmpl:
+        raise ConfigError(f"train.pr_refspec_template must contain '{{pr}}' placeholder, got {tmpl!r}")
+    if any(bad in tmpl for bad in ("..", ":", " ", "\t", "\n", "\r", "\\")) or tmpl.startswith("/"):
+        raise ConfigError(f"train.pr_refspec_template contains unsafe ref characters: {tmpl!r}")
+    return tmpl
+
+
 def _parse_queue(raw: Mapping[str, Any]) -> QueueConfig:
     area_raw = raw.get("area_labels") or {}
     if not isinstance(area_raw, Mapping):
@@ -197,6 +228,12 @@ def _parse_queue(raw: Mapping[str, Any]) -> QueueConfig:
     area_labels: dict[str, tuple[str, ...]] = {}
     for k, v in area_raw.items():
         area_labels[str(k)] = _as_str_tuple(v, ())
+    tracker_backend = str(raw.get("tracker_backend", "github")).strip()
+    if tracker_backend not in ("github", "local", "custom"):
+        raise ConfigError(f"queue.tracker_backend must be 'github', 'local', or 'custom', got {tracker_backend!r}")
+    tracker_module = str(raw["tracker_module"]).strip() if raw.get("tracker_module") else None
+    if tracker_backend == "custom" and not tracker_module:
+        raise ConfigError("queue.tracker_module is required when queue.tracker_backend == 'custom'")
     return QueueConfig(
         area_labels=area_labels,
         seam_files=_as_str_tuple(raw.get("seam_files"), ()),
@@ -206,11 +243,13 @@ def _parse_queue(raw: Mapping[str, Any]) -> QueueConfig:
         ),
         bootstrap_commands=_as_str_dict(raw.get("bootstrap_commands")),
         integration_branch=str(raw.get("integration_branch", "integrate/train")),
-        drift_cap_prs=int(raw.get("drift_cap_prs", 15)),
-        tracker_backend=str(raw.get("tracker_backend", "github")),
+        drift_cap_prs=_require_int(raw.get("drift_cap_prs"), "queue.drift_cap_prs", 15, minimum=1),
+        tracker_backend=tracker_backend,
         local_queue_relpath=str(raw.get("local_queue_relpath", ".agents/local_queue.jsonl")),
-        tracker_module=str(raw["tracker_module"]) if raw.get("tracker_module") else None,
-        enforce_issue_claim_on_push=bool(raw.get("enforce_issue_claim_on_push", False)),
+        tracker_module=tracker_module,
+        enforce_issue_claim_on_push=_require_bool(
+            raw.get("enforce_issue_claim_on_push"), "queue.enforce_issue_claim_on_push", False
+        ),
     )
 
 
@@ -223,16 +262,16 @@ def _parse_train(raw: Mapping[str, Any]) -> TrainConfig:
             extra_cmds.append(cmd)
     return TrainConfig(
         base_branch=str(raw.get("base_branch", "integrate/train")),
-        drift_cap_prs=int(raw.get("drift_cap_prs", 15)),
+        drift_cap_prs=_require_int(raw.get("drift_cap_prs"), "train.drift_cap_prs", 15, minimum=1),
         compileall_targets=_as_str_tuple(raw.get("compileall_targets"), ("src", "scripts")),
         pytest_extra_args=_as_str_tuple(raw.get("pytest_extra_args"), ()),
         pytest_env=_as_str_dict(raw.get("pytest_env")),
-        xdist_workers=int(raw.get("xdist_workers", 0)),
+        xdist_workers=_require_int(raw.get("xdist_workers"), "train.xdist_workers", 0, minimum=0),
         guard_script=str(raw["guard_script"]) if raw.get("guard_script") else None,
         queue_script=str(raw["queue_script"]) if raw.get("queue_script") else None,
         test_command=_as_cmd_tuple(raw.get("test_command")),
         extra_validation_commands=tuple(extra_cmds),
-        pr_refspec_template=str(raw.get("pr_refspec_template", "pull/{pr}/head")),
+        pr_refspec_template=_validate_pr_refspec_template(raw.get("pr_refspec_template")),
         worker_verify_mode=str(raw.get("worker_verify_mode", "full")),
     )
 
@@ -255,7 +294,9 @@ def _parse_worktree(raw: Mapping[str, Any]) -> WorktreeConfig:
         bootstrap_hint_windows=str(raw.get("bootstrap_hint_windows", "")),
         remote_sandbox_env_marker=str(raw["remote_sandbox_env_marker"]) if raw.get("remote_sandbox_env_marker") else None,
         remote_sandbox_escalation_note=str(raw.get("remote_sandbox_escalation_note", "")),
-        auto_sync_fresh_worktree=bool(raw.get("auto_sync_fresh_worktree", False)),
+        auto_sync_fresh_worktree=_require_bool(
+            raw.get("auto_sync_fresh_worktree"), "worktree.auto_sync_fresh_worktree", False
+        ),
         default_branch=str(raw["default_branch"]) if raw.get("default_branch") else None,
     )
 

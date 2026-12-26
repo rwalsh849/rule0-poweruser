@@ -306,28 +306,34 @@ def verify_no_sdid_leakage(sandbox_dir: Path) -> list[str]:
         if t == "spec" or t.startswith("spec/") or t == ".sdid" or t.startswith(".sdid/") or t == ".agents/sdid.json":
             violations.append(f"[NoSdidLeak] Tracked SDID path remains in orphan index: {t}")
 
-    # 3. .agents/rule0.json has no spec/plugins.sdid/sdid plugin_modules
-    cfg_path = sb / ".agents" / "rule0.json"
-    if cfg_path.is_file():
-        try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                if "spec" in data:
-                    violations.append("[NoSdidLeak] .agents/rule0.json still defines top-level 'spec'")
-                if isinstance(data.get("plugins"), dict) and "sdid" in data["plugins"]:
-                    violations.append("[NoSdidLeak] .agents/rule0.json still defines 'plugins.sdid'")
-                pmods = (data.get("rule0") or {}).get("plugin_modules") if isinstance(data.get("rule0"), dict) else []
-                if isinstance(pmods, list) and any("sdid" in str(m).lower() for m in pmods):
-                    violations.append("[NoSdidLeak] .agents/rule0.json still loads an sdid plugin_module")
-        except (OSError, json.JSONDecodeError) as exc:
-            violations.append(f"[NoSdidLeak] Failed to parse .agents/rule0.json: {exc}")
+    # 3. .agents/rule0.json and .rule0.json have no spec/plugins.sdid/sdid plugin_modules
+    for cfg_rel in (".agents/rule0.json", ".rule0.json"):
+        cfg_path = sb / cfg_rel
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    if "spec" in data:
+                        violations.append(f"[NoSdidLeak] {cfg_rel} still defines top-level 'spec'")
+                    if isinstance(data.get("plugins"), dict) and "sdid" in data["plugins"]:
+                        violations.append(f"[NoSdidLeak] {cfg_rel} still defines 'plugins.sdid'")
+                    pmods = (data.get("rule0") or {}).get("plugin_modules") if isinstance(data.get("rule0"), dict) else []
+                    if isinstance(pmods, list) and any("sdid" in str(m).lower() for m in pmods):
+                        violations.append(f"[NoSdidLeak] {cfg_rel} still loads an sdid plugin_module")
+            except (OSError, json.JSONDecodeError) as exc:
+                violations.append(f"[NoSdidLeak] Failed to parse {cfg_rel}: {exc}")
 
-    # 4. Root AGENTS.md contains zero SDID pointers
-    agents_md = sb / "AGENTS.md"
-    if agents_md.is_file():
-        for lineno, line in enumerate(agents_md.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-            if _SDID_DOC_LINE_RE.search(line):
-                violations.append(f"[NoSdidLeak] AGENTS.md:L{lineno} still references SDID/spec")
+    # 4. Agent instruction files contain zero SDID pointers
+    doc_candidates: list[Path] = [sb / "AGENTS.md", sb / "CLAUDE.md", sb / "GEMINI.md"]
+    rules_dir = sb / ".agents" / "rules"
+    if rules_dir.is_dir():
+        doc_candidates.extend(sorted(p for p in rules_dir.glob("*.md") if p.is_file()))
+    for doc_file in doc_candidates:
+        if doc_file.is_file():
+            rel_doc = doc_file.relative_to(sb).as_posix()
+            for lineno, line in enumerate(doc_file.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+                if _SDID_DOC_LINE_RE.search(line):
+                    violations.append(f"[NoSdidLeak] {rel_doc}:L{lineno} still references SDID/spec")
 
     return violations
 
