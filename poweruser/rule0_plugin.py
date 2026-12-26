@@ -23,24 +23,30 @@ class PoweruserPlugin(_BasePlugin):
     name: str = "poweruser"
 
     def on_advise(self, repo_root: Path, config: Any) -> list[dict[str, Any]]:
-        """Surface lightweight Level-3 / subagent routing readiness hints during `rule0 guard --advise`."""
-        advisories: list[dict[str, Any]] = []
+        """Surface opt-in subagent telemetry readiness hints only for repos configuring poweruser."""
+        has_poweruser_cfg = (repo_root / ".agents" / "poweruser.json").is_file() or (
+            repo_root / ".poweruser.json"
+        ).is_file()
+        plugins_map = getattr(config, "plugins", None)
+        if not has_poweruser_cfg and not (isinstance(plugins_map, dict) and "poweruser" in plugins_map):
+            return []
+
         from poweruser.config import resolve_subagent_db_path
 
         db_path = resolve_subagent_db_path(repo_root=repo_root)
         if not db_path.is_file():
-            advisories.append(
+            return [
                 {
+                    "level": 3,
                     "id": "poweruser.subagent_db_uninitialized",
-                    "severity": "info",
-                    "message": (
-                        "Subagent telemetry SQLite DB is not initialized yet. "
+                    "reason": "Poweruser subagent telemetry SQLite DB is not initialized yet.",
+                    "suggestion": (
                         "Run `poweruser subagent-sync` (or set RULE0_POWERUSER_SUBAGENT_DB) "
                         "to enable continuous subagent model/cache optimization."
                     ),
                 }
-            )
-        return advisories
+            ]
+        return []
 
 
 def create_plugin() -> PoweruserPlugin:
