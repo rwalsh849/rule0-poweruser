@@ -11,8 +11,15 @@ Companion repository to [`rwalsh849/rule0`](https://github.com/rwalsh849/rule0) 
 | **Level-3 Multi-Worker SDLC** | `poweruser/tracker.py`, `queue.py`, `train.py`, `worktree.py`, `bootstrap.py` | Multi-worker issue queue with file-overlap & DAG locking, rolling `--no-ff` PR integration trains, symlink-safe Git worktree cleanup, and `SessionStart` worktree bootstrap |
 | **Continuous Subagent Telemetry** | `poweruser/subagent_stats.py`, `subagent_hook.py`, `quota_audit.py` | SQLite telemetry DB (1 row per subagent session: tokens, prompt-cache hit rate, peak context, idle-gap cache survival, cost scenarios) + optional non-blocking `Stop` auto-logging hook + Antigravity quota auditing |
 | **Dynamic Model Routing** | `poweruser route`, `standards/SUBAGENT_MODEL_ROUTING.md`, `skills/subagent-routing/` | Empirically calibrated lookup table and CLI router selecting subagent model & effort tier by task size, context certainty, escalation signals, and live pricing profiles (including cache-cost sensitivity) |
-| **Multi-Model Effort Benchmarks** | `benchmarks/eval_effort_harness.py`, `eval_effort_analyze.py`, `benchmarks/reports/` | Reproducible isolated-worktree replay harness, statistical ROC-AUC / counterfactual escalation analyzer, and strictly anonymized 144-run empirical benchmark report |
+| **Multi-Model & SDID Benchmarks** | `benchmarks/eval_effort_harness.py`, `sdid_ablation.py`, `eval_effort_analyze.py`, `benchmarks/reports/` | Reproducible isolated-worktree & orphan-export replay harness, statistical ROC-AUC / escalation & paired SDID ablation analyzer, and strictly anonymized empirical reports (`144`-run effort study + `64`-run SDID causal ablation) |
 | **Rule 0 Plugin Seam** | `poweruser/rule0_plugin.py` | Automatically registers with `rule0` via `[project.entry-points."rule0.plugins"]` |
+
+## Empirical Evidence (Reproducible Benchmarks)
+
+All benchmark harness code, statistical analyzers, and strictly anonymized datasets live in [`benchmarks/`](benchmarks/README.md):
+
+- **Mechanical Guardrails & Escalation ([`issue_276_empirical_report.md`](benchmarks/reports/issue_276_empirical_report.md), `144` runs across `4` anonymized repos):** Mechanical thrash & retry signals (`[Rule0ThrashAdvisory]`, `max_same_rule_send_backs`) predicted gate exhaustion at **`ROC-AUC = 0.930–0.971`** (`p = 0.001`), and escalating `LOW → HIGH` on Attempt-1 `TestSuiteFailure` rescued **`71.4%`** of recoverable failures at **`-35%` lower blended cost** than `Always HIGH`.
+- **Causal SDID Ablation ([`sdid_ablation_v1_report.md`](benchmarks/reports/sdid_ablation_v1_report.md), `64` runs / `32` matched pairs, `0` leak reads via [`benchmarks/sdid_ablation.py`](benchmarks/sdid_ablation.py)):** Active SDID improved file-targeting Jaccard (`+14.5%`, `p = 0.0023`) and recall (`+12.6%`, `p = 0.0129`) across mature repos with **`0` holdout regressions**, doubled `polyglot_arch` holdout pass rate (`12.5% → 25.0%`), and tripled holdout pass rate on machine-checked schema-contracted API work (`25% → 75%`, `-31.6%` BCU, `-37.5%` wall time) — directly illustrating why **executable, drift-checked specs beat static prose alone**. *(Follow-up 3-arm study adding a static `prose_design_doc_only` control arm is tracked in [`#9`](https://github.com/rwalsh849/rule0-poweruser/issues/9).)*
 
 ## Quick Start
 
