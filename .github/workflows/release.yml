@@ -67,8 +67,10 @@ jobs:
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -q
 
-      - name: Run Rule 0 structural guard
-        run: rule0 guard --repo-root . --check --no-cache
+      - name: Run Rule 0 structural guard & SDID self-spec gate
+        run: |
+          rule0 guard --repo-root . --check --no-cache
+          sdid spec --repo-root . --check --check-index-fresh --check-graph-imports --strict-undeclared-deps --check-module-coverage
 
   release:
     name: Build, Attest & Publish GitHub Release

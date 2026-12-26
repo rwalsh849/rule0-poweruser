@@ -30,7 +30,8 @@ jobs:
           python3 -m pip install --no-cache-dir --no-deps --quiet "rule0>=1.6.1" "rule0-sdid>=0.8.0"
       - name: Run full unit test suite (including rule0 & sdid integration tests)
         run: python3 -m unittest discover -s tests -q
-      - name: Run Rule 0 structural guard & ruff lint
+      - name: Run Rule 0 structural guard, SDID self-spec gate & ruff lint
         run: |
           ruff check --isolated --select E9,F poweruser tests benchmarks
           rule0 guard --repo-root . --check --no-cache
+          sdid spec --repo-root . --check --check-index-fresh --check-graph-imports --strict-undeclared-deps --check-module-coverage
