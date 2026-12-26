@@ -34,6 +34,7 @@ if __package__ in (None, ""):
         sys.path.insert(0, _THIS_ROOT)
 
 from benchmarks.eval_effort_harness import assert_no_leaks
+from benchmarks.sdid_ablation import analyze_sdid_ablation, render_ablation_markdown
 
 
 class AnalysisError(RuntimeError):
@@ -607,6 +608,7 @@ def analyze_runs(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         },
         "escalation_simulation": escalation_sim,
         "sensitivity_analysis": _cohort_sensitivity_analysis(rows),
+        "sdid_ablation": analyze_sdid_ablation(rows),
     }
 
 
@@ -821,6 +823,9 @@ def render_markdown_report(analysis: Mapping[str, Any]) -> str:
             lines.append(f"| `{field_name}` | {g_str} | {l_str} |")
 
     lines.append("")
+    ablation = analysis.get("sdid_ablation")
+    if ablation and (ablation.get("overall_paired") or {}).get("n_pairs", 0) > 0:
+        lines.append(render_ablation_markdown(ablation))
     return "\n".join(lines)
 
 

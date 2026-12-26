@@ -104,7 +104,11 @@ CREATE TABLE IF NOT EXISTS subagent_sessions (
     first_pass_rule_breakdown_json TEXT,
     ingested_at_utc TEXT NOT NULL,
     transcript_path TEXT,
-    transcript_sha256 TEXT
+    transcript_sha256 TEXT,
+    ablation_arm TEXT,
+    arch_invariants_passed INTEGER,
+    exploration_turns_before_first_edit INTEGER,
+    files_read_before_first_edit INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_model_effort ON subagent_sessions(model_family, effort_tier);
@@ -166,6 +170,15 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.executescript(SCHEMA_SQL)
+    existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(subagent_sessions)").fetchall()}
+    for col_name, col_ddl in (
+        ("ablation_arm", "TEXT"),
+        ("arch_invariants_passed", "INTEGER"),
+        ("exploration_turns_before_first_edit", "INTEGER"),
+        ("files_read_before_first_edit", "INTEGER"),
+    ):
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE subagent_sessions ADD COLUMN {col_name} {col_ddl}")
     conn.executemany(
         "INSERT OR IGNORE INTO pricing_profiles VALUES (?, ?, ?, ?, ?, ?)",
         DEFAULT_PRICING_PROFILES,
@@ -270,6 +283,36 @@ def parse_transcript_metrics(
     wipes_5m = 0
     gap_events: list[dict[str, Any]] = []
 
+    _edit_tools = frozenset(
+        {
+            "edit_file",
+            "write_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "edit",
+            "write",
+            "multiedit",
+        }
+    )
+    _read_tools = frozenset(
+        {
+            "read_file",
+            "view_file",
+            "grep_search",
+            "find_by_name",
+            "list_dir",
+            "view_file_outline",
+            "view_code_item",
+            "read",
+            "grep",
+            "glob",
+        }
+    )
+    seen_first_edit = False
+    exploration_turns_before_edit = 0
+    files_read_before_edit = 0
+
     for line in raw_text.splitlines():
         if not line.strip():
             continue
@@ -308,11 +351,25 @@ def parse_transcript_metrics(
             ot = int(o.get("output_tokens") or 0)
             think_chars += len(str(o.get("thinking") or ""))
             tcs = o.get("tool_calls") or []
+            turn_has_edit = False
+            turn_reads = 0
             if isinstance(tcs, list):
                 tool_calls_count += len(tcs)
                 for tc in tcs:
                     if isinstance(tc, Mapping):
-                        tool_counts[str(tc.get("name") or "unknown")] += 1
+                        tname = str(tc.get("name") or "unknown")
+                        tool_counts[tname] += 1
+                        low_name = tname.strip().lower()
+                        if low_name in _edit_tools:
+                            turn_has_edit = True
+                        elif low_name in _read_tools:
+                            turn_reads += 1
+            if not seen_first_edit:
+                if turn_has_edit:
+                    seen_first_edit = True
+                else:
+                    exploration_turns_before_edit += 1
+                    files_read_before_edit += turn_reads
 
             ctx = it + ct
             if llm_turns == 1:
@@ -462,6 +519,16 @@ def parse_transcript_metrics(
         "ingested_at_utc": datetime.now(UTC).isoformat(),
         "transcript_path": None if anonymize_repo else str(resolved),
         "transcript_sha256": sha256,
+        "ablation_arm": str(ev["ablation_arm"]) if ev.get("ablation_arm") else None,
+        "arch_invariants_passed": int(bool(ev["arch_invariants_passed"]))
+        if ev.get("arch_invariants_passed") is not None
+        else None,
+        "exploration_turns_before_first_edit": int(ev["exploration_turns_before_first_edit"])
+        if ev.get("exploration_turns_before_first_edit") is not None
+        else (exploration_turns_before_edit if seen_first_edit else None),
+        "files_read_before_first_edit": int(ev["files_read_before_first_edit"])
+        if ev.get("files_read_before_first_edit") is not None
+        else (files_read_before_edit if seen_first_edit else None),
     }
 
 
@@ -536,6 +603,10 @@ _SESSION_COLUMNS: tuple[str, ...] = (
     "ingested_at_utc",
     "transcript_path",
     "transcript_sha256",
+    "ablation_arm",
+    "arch_invariants_passed",
+    "exploration_turns_before_first_edit",
+    "files_read_before_first_edit",
 )
 
 
