@@ -1,0 +1,333 @@
+{
+  "anti_specs": [
+    {
+      "anti_spec": "Never allow queue_tracker, train_worktree, or subagent_telemetry to cross-import each other directly",
+      "decision_id": "DEC-001",
+      "status": "accepted"
+    },
+    {
+      "anti_spec": "Never introduce third-party runtime dependencies into poweruser/ or benchmarks/",
+      "decision_id": "DEC-001",
+      "status": "accepted"
+    }
+  ],
+  "capabilities": [
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-001"
+      ],
+      "id": "CAP-001",
+      "owner_node": "config_plugin",
+      "path": "spec/capabilities/CAP-001.md",
+      "schemas": [
+        "spec/schemas/poweruser_config.schema.json"
+      ],
+      "source_issues": [
+        "rwalsh849/rule0-poweruser#1"
+      ],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "core",
+      "title": "Standalone Pure-Stdlib Poweruser Configuration & Rule0Plugin Seam"
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-001"
+      ],
+      "id": "CAP-002",
+      "owner_node": "queue_tracker",
+      "path": "spec/capabilities/CAP-002.md",
+      "schemas": [
+        "spec/schemas/poweruser_config.schema.json"
+      ],
+      "source_issues": [
+        "rwalsh849/rule0-poweruser#1"
+      ],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "domain",
+      "title": "Multi-Worker Issue Queue, Locking & Spec-First Funnel"
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-001"
+      ],
+      "id": "CAP-003",
+      "owner_node": "train_worktree",
+      "path": "spec/capabilities/CAP-003.md",
+      "schemas": [
+        "spec/schemas/poweruser_config.schema.json"
+      ],
+      "source_issues": [
+        "rwalsh849/rule0-poweruser#1"
+      ],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "domain",
+      "title": "Rolling PR Integration Train, Isolated Worktrees & Remote Bootstrap"
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-001"
+      ],
+      "id": "CAP-004",
+      "owner_node": "subagent_telemetry",
+      "path": "spec/capabilities/CAP-004.md",
+      "schemas": [
+        "spec/schemas/poweruser_config.schema.json"
+      ],
+      "source_issues": [
+        "rwalsh849/rule0-poweruser#1"
+      ],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "domain",
+      "title": "Quota Auditing & Continuous SQLite Subagent Telemetry/Routing"
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-001"
+      ],
+      "id": "CAP-005",
+      "owner_node": "benchmarks",
+      "path": "spec/capabilities/CAP-005.md",
+      "schemas": [],
+      "source_issues": [
+        "rwalsh849/rule0-poweruser#1"
+      ],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "domain",
+      "title": "Multi-Model Effort Benchmark Harness & Statistical Analyzer"
+    },
+    {
+      "contracts": [],
+      "decisions": [
+        "DEC-001"
+      ],
+      "id": "CAP-006",
+      "owner_node": "cli_entrypoint",
+      "path": "spec/capabilities/CAP-006.md",
+      "schemas": [],
+      "source_issues": [
+        "rwalsh849/rule0-poweruser#1"
+      ],
+      "source_prs": [],
+      "status": "implemented",
+      "tier": "adapter",
+      "title": "Unified Standalone Poweruser CLI Dispatch"
+    }
+  ],
+  "contracts": [],
+  "coverage": {
+    "issue_count": 1,
+    "issues": {
+      "rwalsh849/rule0-poweruser#1": {
+        "capabilities": [
+          "CAP-001",
+          "CAP-002",
+          "CAP-003",
+          "CAP-004",
+          "CAP-005",
+          "CAP-006"
+        ],
+        "decisions": [
+          "DEC-001"
+        ]
+      }
+    },
+    "pr_count": 0,
+    "prs": {},
+    "source_issues": [
+      "rwalsh849/rule0-poweruser#1"
+    ],
+    "source_prs": []
+  },
+  "decisions": [
+    {
+      "anti_specs": [
+        "Never introduce third-party runtime dependencies into poweruser/ or benchmarks/",
+        "Never allow queue_tracker, train_worktree, or subagent_telemetry to cross-import each other directly"
+      ],
+      "capabilities": [
+        "CAP-001",
+        "CAP-002",
+        "CAP-003",
+        "CAP-004",
+        "CAP-005",
+        "CAP-006"
+      ],
+      "evidence_refs": [
+        "issue:1"
+      ],
+      "id": "DEC-001",
+      "path": "spec/decisions/DEC-001.md",
+      "reopen_triggers": [
+        "A new Level-3 orchestration subsystem requires cross-domain coupling between queue_tracker and train_worktree",
+        "A required runtime dependency cannot be expressed with Python >= 3.12 standard library"
+      ],
+      "source_issues": [
+        "rwalsh849/rule0-poweruser#1"
+      ],
+      "source_prs": [],
+      "status": "accepted",
+      "title": "Pure-Stdlib Modular Architecture & Acyclic Domain Isolation for rule0-poweruser"
+    }
+  ],
+  "nodes": [
+    {
+      "capabilities": [
+        "CAP-005"
+      ],
+      "depends_on": [],
+      "forbidden_deps": [
+        "queue_tracker",
+        "train_worktree",
+        "cli_entrypoint"
+      ],
+      "id": "benchmarks",
+      "module_globs": [
+        "benchmarks/*.py"
+      ],
+      "name": "Multi-Model Effort Benchmark Harness & Analyzer",
+      "purpose": "Reproducible multi-model / effort-tier benchmark runner and statistical analyzer for agent task difficulty and cost/quality curves.",
+      "tier": "domain"
+    },
+    {
+      "capabilities": [
+        "CAP-006"
+      ],
+      "depends_on": [
+        "config_plugin",
+        "queue_tracker",
+        "train_worktree",
+        "subagent_telemetry",
+        "benchmarks"
+      ],
+      "forbidden_deps": [],
+      "id": "cli_entrypoint",
+      "module_globs": [
+        "poweruser/cli.py"
+      ],
+      "name": "Unified Poweruser CLI Dispatcher",
+      "purpose": "Pure-stdlib `poweruser` CLI routing queue, train, worktree, bootstrap, quota-audit, subagent-stats, route, subagent-hook, and benchmarks.",
+      "tier": "adapter"
+    },
+    {
+      "capabilities": [
+        "CAP-001"
+      ],
+      "depends_on": [],
+      "forbidden_deps": [
+        "queue_tracker",
+        "train_worktree",
+        "subagent_telemetry",
+        "benchmarks",
+        "cli_entrypoint"
+      ],
+      "id": "config_plugin",
+      "module_globs": [
+        "poweruser/__init__.py",
+        "poweruser/_compat.py",
+        "poweruser/config.py",
+        "poweruser/rule0_plugin.py"
+      ],
+      "name": "Poweruser Config & Rule0 Plugin Seam",
+      "purpose": "Pure-stdlib configuration loader (.agents/poweruser.json and .agents/rule0.json), compatibility helpers, and Rule0Plugin registration.",
+      "tier": "core"
+    },
+    {
+      "capabilities": [
+        "CAP-002"
+      ],
+      "depends_on": [
+        "config_plugin"
+      ],
+      "forbidden_deps": [
+        "train_worktree",
+        "subagent_telemetry",
+        "benchmarks",
+        "cli_entrypoint"
+      ],
+      "id": "queue_tracker",
+      "module_globs": [
+        "poweruser/tracker.py",
+        "poweruser/queue.py",
+        "poweruser/_queue_*.py"
+      ],
+      "name": "Multi-Worker Issue Queue & Tracker Engine",
+      "purpose": "Tracker-agnostic issue queue claiming, area/target-file locking, spec-first funnel triage, and issue lifecycle synchronization.",
+      "tier": "domain"
+    },
+    {
+      "capabilities": [
+        "CAP-004"
+      ],
+      "depends_on": [
+        "config_plugin"
+      ],
+      "forbidden_deps": [
+        "queue_tracker",
+        "train_worktree",
+        "benchmarks",
+        "cli_entrypoint"
+      ],
+      "id": "subagent_telemetry",
+      "module_globs": [
+        "poweruser/quota_audit.py",
+        "poweruser/subagent_stats.py",
+        "poweruser/subagent_hook.py"
+      ],
+      "name": "Quota Audit & Continuous SQLite Subagent Telemetry/Routing",
+      "purpose": "Antigravity quota auditing, SQLite subagent run telemetry, cost/effort routing recommendations, and PostToolUse hook capture.",
+      "tier": "domain"
+    },
+    {
+      "capabilities": [
+        "CAP-003"
+      ],
+      "depends_on": [
+        "config_plugin"
+      ],
+      "forbidden_deps": [
+        "queue_tracker",
+        "subagent_telemetry",
+        "benchmarks",
+        "cli_entrypoint"
+      ],
+      "id": "train_worktree",
+      "module_globs": [
+        "poweruser/train.py",
+        "poweruser/worktree.py",
+        "poweruser/bootstrap.py"
+      ],
+      "name": "Rolling Integration Train & Isolated Worktree Lifecycle",
+      "purpose": "Rolling PR integration train orchestration, isolated git worktree creation/teardown, and remote session bootstrapping.",
+      "tier": "domain"
+    }
+  ],
+  "pending_decisions": [],
+  "schema_version": "1.0",
+  "schemas": [
+    {
+      "path": "spec/schemas/poweruser_config.schema.json",
+      "properties": [
+        "github_repo",
+        "queue",
+        "repo_name",
+        "schema_version",
+        "subagent_stats",
+        "train",
+        "worktree"
+      ],
+      "title": "Poweruser Configuration Schema",
+      "type": "object"
+    }
+  ],
+  "spec_dir": "spec"
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Poweruser Configuration Schema",
+  "type": "object",
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "repo_name": { "type": "string" },
+    "github_repo": { "type": "string" },
+    "queue": { "type": "object" },
+    "train": { "type": "object" },
+    "worktree": { "type": "object" },
+    "subagent_stats": { "type": "object" }
+  },
+  "required": ["schema_version"]
+}
