@@ -22,6 +22,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from poweruser._subagent_metadata import (
+    build_spawn_index,
+    extract_repo_alias_from_text,
+    extract_swarm_worker_self_role,
+    normalize_repo_alias,
+    repair_parent_cycles_in_db,
+    resolve_canonical_repo_alias,
+)
 from poweruser.config import resolve_brain_dir, resolve_subagent_db_path
 
 SCHEMA_SQL = """
@@ -154,7 +162,6 @@ DEFAULT_PRICING_PROFILES: tuple[tuple[str, str, str, float, float, float], ...] 
 _SENDER_RE = re.compile(r"sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _EFFORT_SUFFIX_RE = re.compile(r"[-_](low|medium|high|xhigh)$", re.IGNORECASE)
-_REPO_HINT_RE = re.compile(r"(?:github|repos|src|projects)/([A-Za-z0-9_.-]+)")
 
 
 class SubagentStatsError(RuntimeError):
@@ -232,6 +239,7 @@ def parse_transcript_metrics(
     role: str | None = None,
     subagent_type: str | None = None,
     repo_alias: str | None = None,
+    requested_model_label: str | None = None,
     anonymize_repo: bool = False,
     forbidden_tokens: Sequence[str] = (),
     eval_overlay: Mapping[str, Any] | None = None,
@@ -271,7 +279,10 @@ def parse_transcript_metrics(
     ended_at: str | None = None
     actual_model_id: str | None = None
     inferred_parent = parent_conversation_id
-    inferred_repo = repo_alias
+    inferred_role = role
+    inferred_subagent_type = subagent_type
+    inferred_repo = resolve_canonical_repo_alias(repo_alias) if repo_alias else None
+    is_user_root = False
 
     attempt_idx = 1
     att_stats: dict[int, dict[str, Any]] = defaultdict(lambda: {"turns": 0, "in": 0, "cache": 0, "out": 0, "ts": []})
@@ -326,14 +337,23 @@ def parse_transcript_metrics(
         if o.get("type") == "ERROR_MESSAGE":
             error_events += 1
         content = str(o.get("content") or "")
-        if inferred_parent is None and "sender=" in content:
-            sm = _SENDER_RE.search(content)
-            if sm and sm.group(1) != cid:
-                inferred_parent = sm.group(1)
+        if llm_turns == 0 and (o.get("source") == "USER_EXPLICIT" or o.get("type") == "USER_INPUT"):
+            is_user_root = True
+        if llm_turns == 0 and not is_user_root:
+            if inferred_parent is None and "sender=" in content:
+                sm = _SENDER_RE.search(content)
+                if sm and sm.group(1) != cid:
+                    inferred_parent = sm.group(1)
+            if (inferred_role is None or inferred_subagent_type is None) and content:
+                sw_role, sw_type = extract_swarm_worker_self_role(content)
+                if inferred_role is None and sw_role:
+                    inferred_role = sw_role
+                if inferred_subagent_type is None and sw_type:
+                    inferred_subagent_type = sw_type
         if inferred_repo is None and content:
-            rm = _REPO_HINT_RE.search(content)
-            if rm:
-                inferred_repo = rm.group(1)
+            cand_repo = extract_repo_alias_from_text(content)
+            if cand_repo:
+                inferred_repo = cand_repo
 
         if o.get("source") == "SYSTEM" or (
             "<SYSTEM_MESSAGE>" in content and "Attempt" in content and ("FAILED" in content or "needs fixes" in content)
@@ -440,6 +460,9 @@ def parse_transcript_metrics(
     if ev.get("effort"):
         effort_tier = str(ev["effort"])
 
+    if inferred_subagent_type is None and inferred_parent is not None and ("read_board" in tool_counts or "swarm_wait" in tool_counts):
+        inferred_subagent_type = "swarm_worker"
+
     safe_repo = _anonymize_repo_label(
         str(ev.get("repo_alias") or inferred_repo or "") or None,
         anonymize=anonymize_repo,
@@ -450,8 +473,8 @@ def parse_transcript_metrics(
         "conversation_id": cid,
         "parent_conversation_id": inferred_parent,
         "source_kind": source_kind,
-        "role": role,
-        "subagent_type": subagent_type,
+        "role": inferred_role,
+        "subagent_type": inferred_subagent_type,
         "repo_alias": safe_repo,
         "run_id": ev.get("run_id"),
         "task_id": ev.get("task_id"),
@@ -461,7 +484,7 @@ def parse_transcript_metrics(
         "model_id": actual_model_id,
         "model_family": model_family,
         "effort_tier": effort_tier,
-        "requested_model_label": ev.get("requested_model_label"),
+        "requested_model_label": ev.get("requested_model_label") or requested_model_label,
         "started_at_utc": started_at,
         "ended_at_utc": ended_at,
         "wall_seconds": round(wall_sec, 2),
@@ -684,6 +707,7 @@ def sync_brain_dir(
         return {"scanned": 0, "inserted": 0, "updated": 0, "unchanged": 0, "skipped": 0}
 
     now_ts = datetime.now(UTC).timestamp()
+    spawn_index = build_spawn_index(bdir, max_age_hours=max_age_hours, now_ts=now_ts)
     counts = {"scanned": 0, "inserted": 0, "updated": 0, "unchanged": 0, "skipped": 0}
     conn = open_db(db_path)
     try:
@@ -698,10 +722,17 @@ def sync_brain_dir(
                 if (now_ts - mtime) > (max_age_hours * 3600.0):
                     continue
             counts["scanned"] += 1
+            cid = child.name if _UUID_RE.match(child.name) else None
+            spawn_meta = spawn_index.get(cid) if cid else None
             rec = parse_transcript_metrics(
                 tl,
-                conversation_id=child.name if _UUID_RE.match(child.name) else None,
+                conversation_id=cid,
+                parent_conversation_id=spawn_meta.get("parent_conversation_id") if spawn_meta else None,
                 source_kind=source_kind,
+                role=spawn_meta.get("role") if spawn_meta else None,
+                subagent_type=spawn_meta.get("subagent_type") if spawn_meta else None,
+                repo_alias=spawn_meta.get("repo_alias") if spawn_meta else None,
+                requested_model_label=spawn_meta.get("requested_model_label") if spawn_meta else None,
                 anonymize_repo=anonymize_repo,
                 forbidden_tokens=forbidden_tokens,
             )
@@ -713,6 +744,132 @@ def sync_brain_dir(
                 continue
             status = upsert_session(conn, rec)
             counts[status] += 1
+        repair_parent_cycles_in_db(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    return counts
+
+
+def repair_db_metadata(
+    db_path: Path,
+    brain_dir: Path | None = None,
+    *,
+    prune_roots: bool = False,
+    anonymize_repo: bool = False,
+    forbidden_tokens: Sequence[str] = (),
+) -> dict[str, int]:
+    """Repair historical `live_hook` / `live_sync` metadata (`repo_alias`, `parent_conversation_id`,
+    `role`, `subagent_type`, `requested_model_label`) in-place without touching benchmark rows.
+    """
+    spawn_index = build_spawn_index(brain_dir) if brain_dir is not None else {}
+    bdir = Path(brain_dir).expanduser().resolve() if brain_dir is not None else None
+    counts = {"scanned": 0, "repaired": 0, "cycles_broken": 0, "pruned_roots": 0}
+    conn = open_db(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT conversation_id, parent_conversation_id, role, subagent_type, repo_alias,
+                   requested_model_label, transcript_path, source_kind
+            FROM subagent_sessions
+            WHERE source_kind IN ('live_hook', 'live_sync')
+            """
+        ).fetchall()
+
+        for row in rows:
+            counts["scanned"] += 1
+            cid = str(row["conversation_id"])
+            spawn_meta = spawn_index.get(cid) or {}
+
+            tpath: Path | None = None
+            raw_tp = row["transcript_path"]
+            if isinstance(raw_tp, str) and raw_tp.strip():
+                cand_tp = Path(raw_tp)
+                if cand_tp.is_file():
+                    tpath = cand_tp
+            if tpath is None and bdir is not None and _UUID_RE.match(cid):
+                cand_b = bdir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                if cand_b.is_file():
+                    tpath = cand_b
+
+            new_parent: str | None = row["parent_conversation_id"]
+            new_role: str | None = row["role"]
+            new_type: str | None = row["subagent_type"]
+            new_repo: str | None = normalize_repo_alias(row["repo_alias"])
+            new_req_model: str | None = row["requested_model_label"]
+
+            if tpath is not None:
+                parsed = parse_transcript_metrics(
+                    tpath,
+                    conversation_id=cid,
+                    parent_conversation_id=spawn_meta.get("parent_conversation_id"),
+                    source_kind=str(row["source_kind"]),
+                    role=spawn_meta.get("role"),
+                    subagent_type=spawn_meta.get("subagent_type"),
+                    repo_alias=spawn_meta.get("repo_alias"),
+                    requested_model_label=spawn_meta.get("requested_model_label"),
+                    anonymize_repo=anonymize_repo,
+                    forbidden_tokens=forbidden_tokens,
+                )
+                if parsed is not None:
+                    new_parent = parsed["parent_conversation_id"]
+                    new_role = parsed["role"] or new_role
+                    new_type = parsed["subagent_type"] or new_type
+                    new_repo = parsed["repo_alias"]
+                    new_req_model = parsed["requested_model_label"] or new_req_model
+            else:
+                if spawn_meta:
+                    new_parent = spawn_meta.get("parent_conversation_id") or new_parent
+                    new_role = spawn_meta.get("role") or new_role
+                    new_type = spawn_meta.get("subagent_type") or new_type
+                    if spawn_meta.get("repo_alias"):
+                        new_repo = _anonymize_repo_label(
+                            spawn_meta.get("repo_alias"),
+                            anonymize=anonymize_repo,
+                            forbidden_tokens=forbidden_tokens,
+                        )
+                    new_req_model = spawn_meta.get("requested_model_label") or new_req_model
+                elif new_repo is not None:
+                    new_repo = _anonymize_repo_label(
+                        new_repo,
+                        anonymize=anonymize_repo,
+                        forbidden_tokens=forbidden_tokens,
+                    )
+
+            changed = (
+                new_parent != row["parent_conversation_id"]
+                or new_role != row["role"]
+                or new_type != row["subagent_type"]
+                or new_repo != row["repo_alias"]
+                or new_req_model != row["requested_model_label"]
+            )
+            if changed:
+                conn.execute(
+                    """
+                    UPDATE subagent_sessions
+                    SET parent_conversation_id = ?,
+                        role = ?,
+                        subagent_type = ?,
+                        repo_alias = ?,
+                        requested_model_label = ?
+                    WHERE conversation_id = ?
+                    """,
+                    (new_parent, new_role, new_type, new_repo, new_req_model, cid),
+                )
+                counts["repaired"] += 1
+
+        counts["cycles_broken"] = repair_parent_cycles_in_db(conn)
+
+        if prune_roots:
+            cur = conn.execute(
+                """
+                DELETE FROM subagent_sessions
+                WHERE source_kind IN ('live_hook', 'live_sync')
+                  AND parent_conversation_id IS NULL
+                """
+            )
+            counts["pruned_roots"] = int(cur.rowcount or 0)
+
         conn.commit()
     finally:
         conn.close()
@@ -995,6 +1152,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sync.add_argument("--include-parents", action="store_true", help="Also ingest top-level non-subagent sessions")
     p_sync.add_argument("--anonymize", action="store_true", help="Hash repo names and omit local transcript paths")
     p_sync.add_argument("--max-age-hours", type=float, default=None)
+    p_sync.add_argument(
+        "--repair-metadata",
+        action="store_true",
+        help="Re-normalize repo_alias, break bogus parent cycles, and backfill role/subagent_type on existing live rows",
+    )
+    p_sync.add_argument(
+        "--prune-roots",
+        action="store_true",
+        help="With --repair-metadata, delete live rows whose repaired parent_conversation_id is NULL (misclassified root coordinators)",
+    )
 
     p_rep = sub.add_parser("report", help="Recompute Pareto & cache-TTL report directly from SQLite")
     p_rep.add_argument("--db-path", type=Path, default=None)
@@ -1030,7 +1197,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             anonymize_repo=args.anonymize,
             max_age_hours=args.max_age_hours,
         )
-        print(json.dumps({"ok": True, "db_path": str(db_path), **res}, indent=2))
+        out: dict[str, Any] = {"ok": True, "db_path": str(db_path), **res}
+        if args.repair_metadata:
+            out["repair"] = repair_db_metadata(
+                db_path,
+                bdir,
+                prune_roots=bool(args.prune_roots),
+                anonymize_repo=args.anonymize,
+            )
+        print(json.dumps(out, indent=2))
         return 0
 
     if args.cmd == "report":

@@ -19,11 +19,14 @@ from poweruser.rule0_plugin import create_plugin
 from poweruser.subagent_hook import handle_hook_payload
 from poweruser.subagent_stats import (
     generate_report,
+    normalize_repo_alias,
     open_db,
     parse_model_family_and_effort,
     parse_transcript_metrics,
     recommend_model,
     render_report_markdown,
+    repair_db_metadata,
+    resolve_canonical_repo_alias,
     sync_brain_dir,
 )
 
@@ -230,6 +233,296 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
             self.assertEqual(plugin.name, "poweruser")
             self.assertIsNotNone(open_db(db_path))
             self.assertIsNotNone(parse_transcript_metrics(tl))
+
+    def test_repo_alias_normalization_git_worktrees_and_rejection_of_filenames(self) -> None:
+        # Rejects bare source filenames, generic directory segments, and ephemeral swarm/subagent worktree names
+        for bad in (
+            "obstacles_3d.py",
+            "workflows",
+            "lib",
+            "app",
+            "src",
+            "ISSUE_TEMPLATE",
+            "README.md",
+            "swarm-worker-9-f5f32acc",
+            "subagent-Telemetry-Worker-self-f494a3db",
+        ):
+            self.assertIsNone(normalize_repo_alias(bad), bad)
+
+        # Collapses worktree/mirror suffixes cleanly to canonical repo name
+        self.assertEqual(normalize_repo_alias("alpha_worktrees"), "alpha")
+        self.assertEqual(normalize_repo_alias("alpha_wt_feature_42"), "alpha")
+        self.assertEqual(normalize_repo_alias("alpha-wt-bugfix-99"), "alpha")
+        self.assertEqual(normalize_repo_alias("beta_mirror"), "beta")
+        self.assertEqual(normalize_repo_alias("repo_7fcfa726"), "repo_7fcfa726")
+
+        # Live git repo + linked worktree resolves both to the primary repo's configured repo_name
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            primary = base / "github" / "demo_repo"
+            wt_dir = base / "github" / "demo_repo_worktrees" / "feat-99"
+            primary.mkdir(parents=True)
+            (primary / ".agents").mkdir()
+            (primary / ".agents" / "rule0.json").write_text(
+                json.dumps({"repo_name": "demo_repo"}) + "\n",
+                encoding="utf-8",
+            )
+            (primary / "src").mkdir()
+            (primary / "src" / "obstacles_3d.py").write_text("X = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(primary), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "config", "user.name", "Tester"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "commit", "-m", "init"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(primary), "worktree", "add", "-b", "feat/99", str(wt_dir)],
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(resolve_canonical_repo_alias(primary), "demo_repo")
+            self.assertEqual(resolve_canonical_repo_alias(wt_dir), "demo_repo")
+            self.assertEqual(resolve_canonical_repo_alias(f"file://{wt_dir}"), "demo_repo")
+
+    def test_parent_cycle_prevention_role_extraction_camelcase_hook_and_repair_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            brain = tmp_path / "brain"
+            db_path = tmp_path / "telemetry.sqlite"
+            repo_dir = tmp_path / "github" / "sample_monorepo"
+            (repo_dir / ".agents").mkdir(parents=True)
+            (repo_dir / ".agents" / "rule0.json").write_text(
+                json.dumps({"repo_name": "sample_monorepo"}) + "\n",
+                encoding="utf-8",
+            )
+
+            root_cid = "aaaaaaaa-0000-0000-0000-000000000001"
+            sub_cid = "bbbbbbbb-0000-0000-0000-000000000002"
+            swarm_cid = "cccccccc-0000-0000-0000-000000000003"
+
+            # 1. Root coordinator transcript: starts with USER_INPUT, spawns subagent + swarm worker,
+            #    mentions `src/obstacles_3d.py` AND later receives a reply with `sender=<sub_cid>`.
+            root_tl = brain / root_cid / ".system_generated" / "logs" / "transcript.jsonl"
+            root_tl.parent.mkdir(parents=True)
+            root_events = [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-26T10:00:00Z",
+                    "content": f"<USER_REQUEST>Work on src/obstacles_3d.py and .github/workflows/ci.yml in {repo_dir}</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-26T10:00:05Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 15000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 500,
+                    "tool_calls": [
+                        {
+                            "name": "invoke_subagent",
+                            "args": {
+                                "Role": '"Cold-Audit Reviewer"',
+                                "TypeName": '"research"',
+                                "Model": '"inherit"',
+                            },
+                        },
+                        {
+                            "name": "swarm",
+                            "args": {"action": '"add"', "name": '"worker-1"', "model": '"gemini-4-hydrogen-high"'},
+                        },
+                    ],
+                },
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-12-26T10:00:06Z",
+                    "content": (
+                        "Created At: 2026-12-26T10:00:06Z\nCompleted At: 2026-12-26T10:00:06Z\n"
+                        "Created the following subagent:\n"
+                        + json.dumps({"conversationId": sub_cid, "workspaceUris": [f"file://{repo_dir}"]})
+                    ),
+                },
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-12-26T10:00:07Z",
+                    "content": (
+                        "Created At: 2026-12-26T10:00:07Z\nCompleted At: 2026-12-26T10:00:07Z\n"
+                        + json.dumps(
+                            {
+                                "status": "added",
+                                "name": "worker-1",
+                                "model": "gemini-4-hydrogen-high",
+                                "model_display_name": "Gemini Hydrogen (High)",
+                                "conversation_id": swarm_cid,
+                            }
+                        )
+                    ),
+                },
+                {
+                    # Mid-session reply from child subagent MUST NOT turn root into child of sub_cid!
+                    "step_index": 4,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-26T10:05:00Z",
+                    "content": f"<SYSTEM_MESSAGE>[Message] sender={sub_cid} content=Audit complete</SYSTEM_MESSAGE>",
+                },
+            ]
+            root_tl.write_text("\n".join(json.dumps(e) for e in root_events) + "\n", encoding="utf-8")
+
+            # 2. Subagent transcript spawned by root_cid
+            sub_tl = brain / sub_cid / ".system_generated" / "logs" / "transcript.jsonl"
+            sub_tl.parent.mkdir(parents=True)
+            sub_events = [
+                {
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-26T10:00:10Z",
+                    "content": f"<SYSTEM_MESSAGE>[Message] sender={root_cid} content=Audit src/obstacles_3d.py</SYSTEM_MESSAGE>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-26T10:00:15Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 12000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 400,
+                    "tool_calls": [{"name": "read_file", "args": {}}],
+                },
+            ]
+            sub_tl.write_text("\n".join(json.dumps(e) for e in sub_events) + "\n", encoding="utf-8")
+
+            # 3. Swarm worker transcript spawned by root_cid (includes self-role board banner)
+            swarm_tl = brain / swarm_cid / ".system_generated" / "logs" / "transcript.jsonl"
+            swarm_tl.parent.mkdir(parents=True)
+            swarm_events = [
+                {
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-26T10:00:12Z",
+                    "content": f"<SYSTEM_MESSAGE>[Message] sender={root_cid} content=You have just started. Your assignment (recorded on the board as #5 for @worker-1):</SYSTEM_MESSAGE>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-26T10:00:20Z",
+                    "model": "gemini-4-hydrogen-high",
+                    "input_tokens": 18000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 600,
+                    "tool_calls": [{"name": "read_board", "args": {}}],
+                },
+            ]
+            swarm_tl.write_text("\n".join(json.dumps(e) for e in swarm_events) + "\n", encoding="utf-8")
+
+            # A. Antigravity camelCase Stop hook fast path enriches role, subagent_type, repo_alias from parent + cwd
+            hook_out = handle_hook_payload(
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": sub_cid,
+                    "rootConversationId": root_cid,
+                    "transcriptPath": str(sub_tl),
+                    "cwd": str(repo_dir),
+                },
+                db_path=db_path,
+                brain_dir=brain,
+            )
+            self.assertTrue(hook_out["continue"])
+            self.assertEqual(hook_out["conversation_id"], sub_cid)
+
+            # B. sync_brain_dir(only_subagents=True) skips root_cid (no cycle!) and ingests swarm_cid with full metadata
+            sync_res = sync_brain_dir(db_path, brain, only_subagents=True, source_kind="live_sync")
+            self.assertEqual(sync_res["skipped"], 1)  # root_cid cleanly excluded!
+
+            conn = open_db(db_path)
+            try:
+                rows = {
+                    r["conversation_id"]: dict(r)
+                    for r in conn.execute("SELECT * FROM subagent_sessions").fetchall()
+                }
+            finally:
+                conn.close()
+
+            self.assertNotIn(root_cid, rows)
+            self.assertEqual(rows[sub_cid]["parent_conversation_id"], root_cid)
+            self.assertEqual(rows[sub_cid]["role"], "Cold-Audit Reviewer")
+            self.assertEqual(rows[sub_cid]["subagent_type"], "research")
+            self.assertEqual(rows[sub_cid]["repo_alias"], "sample_monorepo")
+
+            self.assertEqual(rows[swarm_cid]["parent_conversation_id"], root_cid)
+            self.assertEqual(rows[swarm_cid]["role"], "worker-1")
+            self.assertEqual(rows[swarm_cid]["subagent_type"], "swarm_worker")
+            self.assertEqual(rows[swarm_cid]["requested_model_label"], "Gemini Hydrogen (High)")
+            self.assertEqual(rows[swarm_cid]["repo_alias"], "sample_monorepo")
+
+            # C. Simulate legacy dirty DB (cycle root<->sub, obstacles_3d.py alias, NULL roles) and verify --repair-metadata
+            conn = open_db(db_path)
+            try:
+                root_rec = parse_transcript_metrics(root_tl, conversation_id=root_cid, source_kind="live_hook")
+                assert root_rec is not None
+                root_rec["parent_conversation_id"] = sub_cid
+                root_rec["repo_alias"] = "obstacles_3d.py"
+                from poweruser.subagent_stats import upsert_session
+
+                upsert_session(conn, root_rec)
+                conn.execute(
+                    "UPDATE subagent_sessions SET role = NULL, subagent_type = NULL, repo_alias = 'sample_monorepo_worktrees' WHERE conversation_id = ?",
+                    (sub_cid,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            rep = repair_db_metadata(db_path, brain, prune_roots=False)
+            self.assertGreaterEqual(rep["repaired"], 2)
+
+            conn = open_db(db_path)
+            try:
+                fixed = {
+                    r["conversation_id"]: dict(r)
+                    for r in conn.execute("SELECT * FROM subagent_sessions").fetchall()
+                }
+            finally:
+                conn.close()
+
+            self.assertIsNone(fixed[root_cid]["parent_conversation_id"])
+            self.assertEqual(fixed[root_cid]["repo_alias"], "sample_monorepo")
+            self.assertEqual(fixed[sub_cid]["parent_conversation_id"], root_cid)
+            self.assertEqual(fixed[sub_cid]["role"], "Cold-Audit Reviewer")
+            self.assertEqual(fixed[sub_cid]["subagent_type"], "research")
+            self.assertEqual(fixed[sub_cid]["repo_alias"], "sample_monorepo")
+
+            # D. CLI `subagent-sync --repair-metadata --prune-roots` removes misclassified root rows cleanly
+            rc = cli_main(
+                [
+                    "subagent-sync",
+                    "--db-path",
+                    str(db_path),
+                    "--brain-dir",
+                    str(brain),
+                    "--repair-metadata",
+                    "--prune-roots",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            conn = open_db(db_path)
+            try:
+                remaining = {r["conversation_id"] for r in conn.execute("SELECT conversation_id FROM subagent_sessions").fetchall()}
+            finally:
+                conn.close()
+            self.assertEqual(remaining, {sub_cid, swarm_cid})
 
 
 if __name__ == "__main__":
