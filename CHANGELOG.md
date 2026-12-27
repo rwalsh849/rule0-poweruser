@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.6 (2026-12-27)
+
+Drop-in patch release adding strict `.agents/rule0.json` governance wiring over `poweruser/`, explicitly annotating external transcript/hook JSONL and `rule0` plugin-seam boundaries, and fixing `SpecRefConfig` test coercion for `rule0-sdid>=0.12.0` compatibility (PR #24).
+
+### Fixed & Added
+- **Explicit `.agents/rule0.json` Governance Wiring & Boundary Hygiene (`.agents/rule0.json`, `poweruser/_subagent_metadata.py`, `poweruser/subagent_hook.py`, `poweruser/subagent_stats.py`, `poweruser/rule0_plugin.py`, `poweruser/train.py`, `poweruser/_compat.py`, `tests/test_queue_spec_first_funnel.py` — PR #24):**
+  - Committed `.agents/rule0.json` scanning `["poweruser"]` with `check_unsafe_path_strip: true`, `check_runtime_airgap: true`, `cold_audit_policy: "advise"`, `spec.enforce_module_coverage: true`, and `test_audit` timing budgets (`mutation_workers: 4`).
+  - Explicitly annotated external harness-transcript/hook JSONL boundary handlers and intentional `rule0` interop seams with narrow `# rule0-ok:` reasons, and coerced `ProjectConfig` via `sdid.config.coerce_project_config()` in `tests/test_queue_spec_first_funnel.py`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.5` → `0.2.6`):** Zero breaking CLI, SQLite schema, or config changes.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.5" "rule0-sdid==0.12.1" "rule0-poweruser==0.2.6"`.
+
 ## 0.2.5 (2026-12-27)
 
 Drop-in patch release aligning `poweruser queue sync-pr-issues` with `cleanup-merged-issues` strictly on closing-keyword references (PR #22, closes #18) and updating empirical subagent/swarm model routing defaults to prefer `Gemini Neon (High)` for swarm workers and generally avoid `Gemini Helium` (PR #21).

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rule0-poweruser"
-version = "0.2.5"
+version = "0.2.6"
 description = "Level-3 multi-worker SDLC orchestration (queue, rolling train, worktree, bootstrap), Antigravity quota auditing, multi-model effort benchmarking, and continuous SQLite subagent telemetry & routing."
 readme = "README.md"
 license = "Apache-2.0"
