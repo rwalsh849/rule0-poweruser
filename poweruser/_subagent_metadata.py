@@ -211,7 +211,7 @@ def _read_repo_name_from_config(repo_root: Path) -> str | None:
             continue
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError):  # rule0-ok: optional consumer config hint falls back to repo directory name
             continue
         if isinstance(data, Mapping):
             raw = data.get("repo_name")
@@ -317,7 +317,7 @@ def _unquote_tool_arg(raw: Any) -> str | None:
             decoded = json.loads(text)
             if isinstance(decoded, str):
                 text = decoded.strip()
-        except json.JSONDecodeError:
+        except json.JSONDecodeError:  # rule0-ok: quoted role label fallback when value is not valid JSON string
             text = text[1:-1].strip()
     return text or None
 
@@ -330,7 +330,7 @@ def _extract_json_objects_after_headers(content: str) -> list[dict[str, Any]]:
             continue
         try:
             parsed = json.loads(stripped)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError:  # rule0-ok: external harness transcript JSONL may contain truncated lines
             continue
         if isinstance(parsed, dict):
             objs.append(parsed)
@@ -377,7 +377,7 @@ def extract_spawned_children_metadata(
             continue
         try:
             obj = json.loads(line)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError:  # rule0-ok: external harness transcript JSONL may contain truncated lines
             continue
         if not isinstance(obj, dict):
             continue
@@ -408,7 +408,7 @@ def extract_spawned_children_metadata(
             if m:
                 try:
                     res_obj = json.loads(m.group(1))
-                except json.JSONDecodeError:
+                except json.JSONDecodeError:  # rule0-ok: best-effort parse of embedded subagent creation payload in transcript
                     res_obj = None
                 if isinstance(res_obj, dict):
                     child_cid = str(res_obj.get("conversationId") or "").strip()

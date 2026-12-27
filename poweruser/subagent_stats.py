@@ -368,7 +368,7 @@ def parse_transcript_metrics(
             continue
         try:
             o = json.loads(line)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError:  # rule0-ok: external harness transcript JSONL may contain truncated lines
             continue
         if not isinstance(o, dict):
             continue

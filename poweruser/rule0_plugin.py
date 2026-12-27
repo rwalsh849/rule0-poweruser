@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from rule0.plugins import Rule0Plugin as _BasePlugin  # type: ignore[import-not-found]
+    from rule0.plugins import Rule0Plugin as _BasePlugin  # type: ignore[import-not-found]  # rule0-ok: intentional Rule0Plugin adapter seam
 except ImportError:
 
     class _BasePlugin:  # type: ignore[no-redef]

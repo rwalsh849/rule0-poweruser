@@ -38,7 +38,7 @@ def resolve_plugin_spec_cli(
 ) -> tuple[str, ...] | None:
     """Resolve an optional `sdid spec` CLI command via `rule0.plugins` or PATH fallback."""
     try:
-        from rule0.plugins import resolve_plugin_spec_cli as _rule0_resolve  # type: ignore[import-not-found]
+        from rule0.plugins import resolve_plugin_spec_cli as _rule0_resolve  # type: ignore[import-not-found]  # rule0-ok: intentional optional rule0 plugin-seam bridge
     except ImportError:
         _rule0_resolve = None
 

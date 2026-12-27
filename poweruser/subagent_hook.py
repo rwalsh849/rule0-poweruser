@@ -303,7 +303,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
                     payload = parsed
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError):  # rule0-ok: non-blocking telemetry hook ignores malformed stdin payload
             payload = {}
 
     try:
