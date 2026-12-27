@@ -773,7 +773,9 @@ class TestGuardSpecFirstPrBackstop(unittest.TestCase):
         self.assertTrue(any("[SpecFirstMissingSpec]" in v and "DEC-999" in v for v in viols), viols)
 
     def test_pre_push_default_base_prefers_rolling_integration_train_when_ahead_of_main(self) -> None:
-        cfg = load_config(self.root_train)
+        from sdid.config import coerce_project_config
+
+        cfg = coerce_project_config(load_config(self.root_train), self.root_train)
         sf_base = resolve_spec_first_diff_base(
             self.root_train,
             cfg,

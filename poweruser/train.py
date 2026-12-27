@@ -366,7 +366,7 @@ def _resolve_helper_script(repo_dir: Path, configured: Optional[str], default_si
         return sibling
     if default_sibling == "guard.py":
         try:
-            import rule0.guard as _rg  # type: ignore[import-not-found]
+            import rule0.guard as _rg  # type: ignore[import-not-found]  # rule0-ok: intentional optional rule0 interop seam
 
             if getattr(_rg, "__file__", None):
                 return Path(_rg.__file__).resolve()
