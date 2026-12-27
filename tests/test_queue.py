@@ -2081,5 +2081,246 @@ class TestSpecFirstQueueEnforcement(unittest.TestCase):
             self.assertEqual(claimed["claimed_label"], "in-progress:cloud")
 
 
+class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
+    def test_large_pr_body_over_150kib_via_github_event_path_alias_and_body_file(self) -> None:
+        from poweruser.queue import (
+            load_pr_body_file,
+            load_pr_metadata_from_event_file,
+            resolve_sync_pr_inputs,
+        )
+
+        # Build a >180 KiB PR body simulating an embedded Tier 1/2 PR Review Receipt with #42 after the large receipt
+        large_receipt = (
+            "<!-- rule0-review-receipt:begin -->\n"
+            + ("- `tests/test_big.py::test_node` (Refs #999)\n" * 4200)
+            + "<!-- rule0-review-receipt:end -->\n"
+        )
+        large_body = f"## Summary\n\n{large_receipt}\nFixes #42 cleanly.\n"
+        self.assertGreater(len(large_body.encode("utf-8")), 150 * 1024)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / ".agents").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "github_repo": "acme/demo",
+                        "queue": {"tracker_backend": "local", "local_queue_relpath": ".agents/local_queue.jsonl"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            event_path = root / "event.json"
+            event_path.write_text(
+                json.dumps({"pull_request": {"title": "feat: large PR #41", "body": large_body}}),
+                encoding="utf-8",
+            )
+            body_file = root / "pr_body.md"
+            body_file.write_text(large_body, encoding="utf-8")
+
+            # Direct helpers
+            ev_title, ev_body = load_pr_metadata_from_event_file(str(event_path))
+            self.assertEqual(ev_title, "feat: large PR #41")
+            self.assertEqual(ev_body, large_body)
+            self.assertEqual(load_pr_body_file(str(body_file)), large_body)
+
+            # Implicit GITHUB_EVENT_PATH fallback when --pr-body, --pr-body-file, and PR_BODY are unset
+            res_t, res_b = resolve_sync_pr_inputs(environ={"GITHUB_EVENT_PATH": str(event_path)})
+            self.assertEqual(res_t, "feat: large PR #41")
+            self.assertEqual(res_b, large_body)
+
+            # Explicit --github-event-path overrides ambient PR_TITLE / PR_BODY env vars
+            exp_t, exp_b = resolve_sync_pr_inputs(
+                github_event_path=str(event_path),
+                environ={"PR_TITLE": "stale ambient title", "PR_BODY": "stale ambient body"},
+            )
+            self.assertEqual(exp_t, "feat: large PR #41")
+            self.assertEqual(exp_b, large_body)
+
+            # Explicit --pr-title / --pr-body-file override explicit --github-event-path
+            ovr_t, ovr_b = resolve_sync_pr_inputs(
+                pr_title="explicit title",
+                pr_body_file=str(body_file),
+                github_event_path=str(event_path),
+                environ={"PR_TITLE": "ambient", "PR_BODY": "ambient"},
+            )
+            self.assertEqual(ovr_t, "explicit title")
+            self.assertEqual(ovr_b, large_body)
+
+            # Legacy PR_TITLE / PR_BODY env vars stay backward-compatible and do not read GITHUB_EVENT_PATH
+            leg_t, leg_b = resolve_sync_pr_inputs(
+                environ={
+                    "PR_TITLE": "legacy title",
+                    "PR_BODY": "legacy body",
+                    "GITHUB_EVENT_PATH": str(root / "missing.json"),
+                }
+            )
+            self.assertEqual((leg_t, leg_b), ("legacy title", "legacy body"))
+
+            # Null pull_request.body in GitHub webhook payload normalizes cleanly to ""
+            null_event = root / "null_body_event.json"
+            null_event.write_text(
+                json.dumps({"pull_request": {"title": "Fixes #1", "body": None}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(load_pr_metadata_from_event_file(str(null_event)), ("Fixes #1", ""))
+
+            # CLI end-to-end with --github-event-path, --event-path alias, and --pr-body-file
+            # Title references #41 and >150 KiB body uniquely references #42 so neither can be silently dropped.
+            class _FakeTracker:
+                backend_name = "memory"
+
+                def __init__(self) -> None:
+                    self.issues = {
+                        "41": {"number": 41, "state": "open", "labels": [{"name": "in-progress:local"}]},
+                        "42": {"number": 42, "state": "open", "labels": [{"name": "in-progress:local"}]},
+                    }
+                    self.updates: list[tuple[str, list[str]]] = []
+
+                def get_issue(self, issue_id: str) -> dict[str, object]:
+                    if issue_id not in self.issues:
+                        raise WorkQueueError(f"Issue #{issue_id} not found (HTTP 404)")
+                    return self.issues[issue_id]
+
+                def update_issue(self, issue_id: str, *, labels=None, state=None) -> dict[str, object]:
+                    self.updates.append((issue_id, list(labels or [])))
+                    self.issues[issue_id]["labels"] = [{"name": lb} for lb in (labels or [])]
+                    return self.issues[issue_id]
+
+            for flag_args, expected_checked in (
+                (["--github-event-path", str(event_path)], [41, 42]),
+                (["--event-path", str(event_path)], [41, 42]),
+                (["--pr-title", "feat: large PR #41", "--pr-body-file", str(body_file)], [41, 42]),
+            ):
+                tr = _FakeTracker()
+                with (
+                    mock.patch("poweruser.queue.resolve_tracker", return_value=tr),
+                    mock.patch.dict(os.environ, {"PR_TITLE": "ambient", "PR_BODY": ""}, clear=False),
+                ):
+                    os.environ.pop("GITHUB_EVENT_PATH", None)
+                    rc, out = _run_queue_cli(
+                        ["--repo-dir", str(root), "sync-pr-issues", *flag_args]
+                    )
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(out["checked"], expected_checked)
+                self.assertEqual(len(out["updated"]), 2)
+                self.assertEqual([u["applied"] for u in out["updated"]], ["pr-open:local", "pr-open:local"])
+                self.assertEqual(tr.updates, [("41", ["pr-open:local"]), ("42", ["pr-open:local"])])
+
+            # CLI fail-closed exit code 1 on missing event path and conflicting flags
+            tr_fail = _FakeTracker()
+            with mock.patch("poweruser.queue.resolve_tracker", return_value=tr_fail):
+                rc_missing, err_missing = _run_queue_cli(
+                    ["--repo-dir", str(root), "sync-pr-issues", "--github-event-path", str(root / "missing.json")]
+                )
+                rc_conflict, err_conflict = _run_queue_cli(
+                    [
+                        "--repo-dir",
+                        str(root),
+                        "sync-pr-issues",
+                        "--pr-body",
+                        "inline",
+                        "--pr-body-file",
+                        str(body_file),
+                    ]
+                )
+            self.assertEqual(rc_missing, 1)
+            self.assertEqual(err_missing["status"], "error")
+            self.assertEqual(rc_conflict, 1)
+            self.assertEqual(err_conflict["status"], "error")
+            self.assertEqual(tr_fail.updates, [])
+
+    def test_sync_pr_inputs_fail_closed_on_missing_symlink_malformed_and_conflicting_args(self) -> None:
+        from poweruser.queue import resolve_sync_pr_inputs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            real_event = root / "real_event.json"
+            real_event.write_text(json.dumps({"pull_request": {"title": "ok", "body": "ok"}}), encoding="utf-8")
+            real_body = root / "real_body.md"
+            real_body.write_text("Fixes #1", encoding="utf-8")
+
+            # Conflicting --pr-body and --pr-body-file
+            with self.assertRaises(WorkQueueError):
+                resolve_sync_pr_inputs(pr_body="inline", pr_body_file=str(real_body), environ={})
+
+            # Missing files
+            with self.assertRaises(WorkQueueError):
+                resolve_sync_pr_inputs(github_event_path=str(root / "does_not_exist.json"), environ={})
+            with self.assertRaises(WorkQueueError):
+                resolve_sync_pr_inputs(pr_body_file=str(root / "does_not_exist.md"), environ={})
+
+            # Empty / control-char / directory paths
+            for bad_path in ("", "   ", "bad\npath.json", "bad\x00path.json", f"{real_event}\n", str(root)):
+                with self.assertRaises(WorkQueueError):
+                    resolve_sync_pr_inputs(github_event_path=bad_path, environ={})
+                with self.assertRaises(WorkQueueError):
+                    resolve_sync_pr_inputs(pr_body_file=bad_path, environ={})
+
+            # Implicit GITHUB_EVENT_PATH fails closed on whitespace-only, control chars, missing, or malformed files
+            for bad_env_ev in ("   ", "\n", f"{real_event}\n", str(root / "missing.json")):
+                with self.assertRaises(WorkQueueError):
+                    resolve_sync_pr_inputs(environ={"GITHUB_EVENT_PATH": bad_env_ev})
+
+            # Invalid UTF-8 bytes fail closed
+            bad_utf8 = root / "bad_utf8.bin"
+            bad_utf8.write_bytes(b"\xff\xfe\x00invalid")
+            with self.assertRaises(WorkQueueError):
+                resolve_sync_pr_inputs(pr_body_file=str(bad_utf8), environ={})
+            with self.assertRaises(WorkQueueError):
+                resolve_sync_pr_inputs(github_event_path=str(bad_utf8), environ={})
+
+            # Malformed JSON / wrong shape / missing title or body / non-string title or body
+            for idx, payload in enumerate(
+                (
+                    "{not-json",
+                    json.dumps(["not", "an", "object"]),
+                    json.dumps({"action": "opened"}),
+                    json.dumps({"pull_request": {}}),
+                    json.dumps({"pull_request": {"number": 42}}),
+                    json.dumps({"pull_request": {"title": None, "body": "ok"}}),
+                    json.dumps({"pull_request": {"title": "ok"}}),
+                    json.dumps({"pull_request": "not-a-dict"}),
+                    json.dumps({"pull_request": {"title": 123, "body": "ok"}}),
+                    json.dumps({"pull_request": {"title": "ok", "body": ["bad"]}}),
+                )
+            ):
+                bad_ev = root / f"bad_{idx}.json"
+                bad_ev.write_text(payload, encoding="utf-8")
+                with self.assertRaises(WorkQueueError):
+                    resolve_sync_pr_inputs(github_event_path=str(bad_ev), environ={})
+
+            # Symlinks (leaf and ancestor directory) and non-regular files (FIFO) rejected fail-closed
+            if os.name != "nt":
+                sym_ev = root / "sym_event.json"
+                sym_ev.symlink_to(real_event)
+                with self.assertRaises(WorkQueueError):
+                    resolve_sync_pr_inputs(github_event_path=str(sym_ev), environ={})
+                with self.assertRaises(WorkQueueError):
+                    resolve_sync_pr_inputs(environ={"GITHUB_EVENT_PATH": str(sym_ev)})
+
+                sym_body = root / "sym_body.md"
+                sym_body.symlink_to(real_body)
+                with self.assertRaises(WorkQueueError):
+                    resolve_sync_pr_inputs(pr_body_file=str(sym_body), environ={})
+
+                nested_dir = root / "real_dir"
+                nested_dir.mkdir()
+                (nested_dir / "event.json").write_text(
+                    json.dumps({"pull_request": {"title": "ok", "body": "ok"}}),
+                    encoding="utf-8",
+                )
+                sym_dir = root / "sym_dir"
+                sym_dir.symlink_to(nested_dir)
+                with self.assertRaises(WorkQueueError):
+                    resolve_sync_pr_inputs(github_event_path=str(sym_dir / "event.json"), environ={})
+
+                fifo_path = root / "pipe.json"
+                os.mkfifo(fifo_path)
+                with self.assertRaises(WorkQueueError):
+                    resolve_sync_pr_inputs(github_event_path=str(fifo_path), environ={})
+
+
 if __name__ == "__main__":
     unittest.main()
