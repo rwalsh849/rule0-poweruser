@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.5 (2026-12-27)
+
+Drop-in patch release aligning `poweruser queue sync-pr-issues` with `cleanup-merged-issues` strictly on closing-keyword references (PR #22, closes #18) and updating empirical subagent/swarm model routing defaults to prefer `Gemini Neon (High)` for swarm workers and generally avoid `Gemini Helium` (PR #21).
+
+### Fixed & Changed
+- **Symmetric Closing-Keyword Issue Lifecycle (`poweruser/_queue_lifecycle.py`, `poweruser/queue.py`, `spec/capabilities/CAP-002.md`, `tests/test_queue.py` — PR #22, closes #18):**
+  - Scoped both `pr-open:*` labeling and the fail-closed `blocked`/`needs-decision` PR gate in `sync-pr-issues` strictly to closing-keyword references (`Closes`/`Fixes`/`Resolves #<N>`), matching `cleanup-merged-issues` so informational `Refs #<N>` / `Part of #<N>` mentions never block PR sync or leave stranded `pr-open:*` locks after merge.
+  - Added `extract_pr_closing_issues()` and hardened `_CLOSING_KEYWORD_PREFIX` / `_strip_code_and_noise_markup()` against newline-crossing false matches, hyphen/underscore compound words (`hot-fix #10`), and stripped-markup adjacency fabrication.
+- **Empirical Subagent & `/swarm` Model Routing Defaults (`standards/SUBAGENT_MODEL_ROUTING.md`, `skills/subagent-routing/SKILL.md`, `adapters/antigravity/skills/start-sdlc-session/SKILL.md`, `poweruser/subagent_stats.py`, `tests/test_subagent_stats.py` — PR #21):**
+  - Added `--session-mode swarm` to `poweruser route` / `recommend_model()`, defaulting long-lived/sleeping swarm workers to `gemini-neon (high)` (or `gemini-carbon (low)` with `--budget first_pass_clean`) based on live production SQLite telemetry (`1,757` sessions).
+  - Replaced `gemini-helium` defaults in `recommend_model()` and routing docs with cache-durable `gemini-neon` / `gemini-carbon` tiers.
+
+### Upgrade Notes
+- **Behavioral alignment (`0.2.4` → `0.2.5`):** `poweruser queue sync-pr-issues` now ignores non-closing `Refs #<N>` / bare `#<N>` mentions and operates strictly on closing keywords (`Closes`/`Fixes`/`Resolves #<N>`). Existing PRs using `Closes #<N>` are unaffected; informational `Refs #<N>` links will no longer receive `pr-open:*` labels or fail on `blocked`/`needs-decision`.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.3" "rule0-sdid==0.12.0" "rule0-poweruser==0.2.5"`.
+
 ## 0.2.4 (2026-12-27)
 
 Drop-in patch release adding a `.venv`/worktree-safe Antigravity `Stop` subagent telemetry hook & `--install` helper, header-anchored live command-failure/tool-error/hook-deny/follow-up/model-switch counters, normalized live `task_type` & `requested_model_label` / `model_family` extraction, and true non-idle `active_seconds` computation (PR #19).
