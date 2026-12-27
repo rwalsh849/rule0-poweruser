@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.4 (2026-12-27)
+
+Drop-in patch release adding a `.venv`/worktree-safe Antigravity `Stop` subagent telemetry hook & `--install` helper, header-anchored live command-failure/tool-error/hook-deny/follow-up/model-switch counters, normalized live `task_type` & `requested_model_label` / `model_family` extraction, and true non-idle `active_seconds` computation (PR #19).
+
+### Added & Fixed
+- **`.venv`/Worktree-Safe Antigravity `Stop` Hook & Installer (`poweruser/subagent_hook.py`, `adapters/antigravity/hooks.json`, `spec/capabilities/CAP-004.md`, `tests/test_subagent_stats.py` — PR #19):**
+  - Replaced bare `"poweruser-subagent-hook || python3 -m poweruser.subagent_hook"` with `build_antigravity_subagent_hook_command()` resolving repository root (`git rev-parse --show-toplevel` + non-git `.agents/` fallback), worktree common root, configured `venv_candidates`, `PATH`, user/Homebrew bins, and `importlib.util.find_spec("poweruser.subagent_hook")` probes (`</dev/null`), degrading strictly fail-open (`{"continue": true}`, exit `0`) if uninstalled.
+  - Added fail-closed `install_antigravity_subagent_hook()` + CLI `poweruser subagent-hook --install [--repo-root .]` (preserving unrelated hook groups and rejecting nonexistent repo roots, corrupt JSON, and symlinked `.agents/` or `hooks.json`).
+- **Live Quality Counters, Normalized `task_type`, Model Normalization & Sleep-Free `active_seconds` (`poweruser/_subagent_metadata.py`, `poweruser/subagent_stats.py`, `tests/test_subagent_stats.py` — PR #19):**
+  - Added auto-migrated SQLite columns (`failed_command_count`, `tool_error_count`, `hook_deny_count`, `followup_message_count`, `model_switched`, `distinct_models_json`) with header-anchored transcript extractors and surfaced averages in `generate_report()`.
+  - Added word-boundary `infer_live_task_type(role, subagent_type)` taxonomy, defaulted omitted `invoke_subagent` `Model` args to `"inherit"`, canonicalized `"Gemini 4 <Family> (<Effort>)"` labels, and collapsed `-tiered` model IDs into their base `model_family`.
+  - Fixed `active_seconds` / `attempt1_active_seconds` to exclude `>= 180s` idle/swarm sleep pauses instead of adding `180s` per pause, and extended `repair_db_metadata()` to backfill all updated columns across existing live rows.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.3` → `0.2.4`):** Zero breaking CLI, SQLite schema, or config changes; `open_db()` auto-migrates existing databases via `ALTER TABLE ADD COLUMN`.
+- **Enabling continuous `Stop` hook logging:** Run `poweruser subagent-hook --install --repo-root .` inside each Antigravity repository (merges cleanly alongside `rule0`'s `.agents/hooks.json` guard hooks).
+- **Backfilling historical SQLite rows:** Run `poweruser subagent-sync --repair-metadata --prune-roots` to populate `task_type`, live failure/deny/follow-up counters, canonical `requested_model_label`/`model_family`, and sleep-free `active_seconds` across existing rows.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.2" "rule0-sdid==0.11.1" "rule0-poweruser==0.2.4"`.
+
 ## 0.2.3 (2026-12-26)
 
 Drop-in patch release adding `--github-event-path` / `--event-path` and `--pr-body-file` to `poweruser queue sync-pr-issues` so GitHub Actions issue-lifecycle workflows never hit Linux `MAX_ARG_STRLEN` (`E2BIG`) on large (> 128 KiB) PR bodies (PR #16, closes #13; paired with `rule0 v2.3.2`).
