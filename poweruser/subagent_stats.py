@@ -1224,6 +1224,23 @@ def recommend_model(
             "action": "start_adversarial",
             "reason": "Adversarial review and holdout-test generation benefit from high reasoning effort (ideally in a different Gemini family than the PR author).",
         }
+    elif mode_norm == "swarm":
+        if budget_norm == "first_pass_clean":
+            rec = {
+                "recommended_model": "gemini-carbon",
+                "recommended_effort": "low",
+                "escalation_target": "gemini-neon (high)",
+                "action": "start_swarm_carbon_low",
+                "reason": "Swarm role prioritizing 1st-pass cleanliness/persistent train sweeps: carbon-low preserves prompt cache across idle gaps (9.3% >=5m wipes vs 31.5% on hydrogen and 85.1% on helium).",
+            }
+        else:
+            rec = {
+                "recommended_model": "gemini-neon",
+                "recommended_effort": "high",
+                "escalation_target": "gemini-carbon (low) or cross-family adversarial review",
+                "action": "start_swarm_worker",
+                "reason": "Long-lived/sleeping swarm worker default: live telemetry shows neon-high outperforms hydrogen-high (9.5% vs 31.5% >=5m cache wipes, 2.2x lower mean BCU, ~half the failed commands) and avoids helium's 85% >=3m cache cliff.",
+            }
     elif comp_norm in ("L", "XL", "L/XL"):
         if budget_norm == "first_pass_clean":
             rec = {
@@ -1248,7 +1265,7 @@ def recommend_model(
                 "recommended_effort": "medium",
                 "escalation_target": "gemini-neon (high)",
                 "action": "start_interactive_safe",
-                "reason": "Interactive session with potential >=5m pauses: neon retains cache past 26m (avoid hydrogen which suffered 48% cache wipes >=5m).",
+                "reason": "Interactive session with potential >=5m pauses: neon retains cache past 26m (avoid hydrogen at 31.5% and helium at 85.1% >=5m cache wipes).",
             }
         elif budget_norm == "quota_safe":
             rec = {
@@ -1256,15 +1273,15 @@ def recommend_model(
                 "recommended_effort": "low",
                 "escalation_target": "gemini-neon (high) on Attempt-1 TestSuiteFailure",
                 "action": "start_budget_with_escalation",
-                "reason": "Quota-safe XS/S start: neon-low (213k BCU) with immediate escalation to neon-high on Attempt-1 test failure.",
+                "reason": "Quota-safe XS/S start: neon-low (213k BCU, durable prompt cache; avoids helium's 85% >=3m cache cliff) with immediate escalation to neon-high on Attempt-1 test failure.",
             }
         else:
             rec = {
-                "recommended_model": "gemini-helium",
+                "recommended_model": "gemini-neon",
                 "recommended_effort": "medium",
                 "escalation_target": "gemini-neon (high) on Attempt-1 TestSuiteFailure",
-                "action": "start_pareto_value",
-                "reason": "Pareto value sweet spot for bounded XS/S autonomous tasks (293k BCU, 0 gate exhaustions); escalate to neon-high if Attempt-1 tests fail.",
+                "action": "start_neon_balanced",
+                "reason": "Cache-durable default for bounded XS/S autonomous tasks (0 gate exhaustions, 9.5% >=5m wipes; avoids helium's 85% >=3m cache cliff); escalate to neon-high if Attempt-1 tests fail.",
             }
     else:
         # M bounded
@@ -1274,7 +1291,7 @@ def recommend_model(
                 "recommended_effort": "medium",
                 "escalation_target": "gemini-neon (high)",
                 "action": "start_interactive_safe",
-                "reason": "Bounded M task in interactive mode: neon-medium preserves prompt cache across pauses; escalate to neon-high on TestSuiteFailure.",
+                "reason": "Bounded M task in interactive mode: neon-medium preserves prompt cache across pauses (avoid hydrogen and helium); escalate to neon-high on TestSuiteFailure.",
             }
         elif budget_norm == "first_pass_clean":
             rec = {
@@ -1286,11 +1303,11 @@ def recommend_model(
             }
         else:
             rec = {
-                "recommended_model": "gemini-helium",
+                "recommended_model": "gemini-neon",
                 "recommended_effort": "medium",
                 "escalation_target": "gemini-neon (high) on Attempt-1 TestSuiteFailure",
-                "action": "start_pareto_value",
-                "reason": "Pareto value default for bounded M autonomous tasks (293k BCU, 0 exhaustions); escalate to neon-high on Attempt-1 TestSuiteFailure.",
+                "action": "start_neon_balanced",
+                "reason": "Cache-durable default for bounded M autonomous tasks (0 exhaustions, 9.5% >=5m wipes; avoids helium's 85% >=3m cache cliff); escalate to neon-high on Attempt-1 TestSuiteFailure (or start on neon-high for swarm workers).",
             }
 
     # Attach live DB context if available
@@ -1342,7 +1359,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rt = sub.add_parser("route", help="Calculate recommended subagent model & effort")
     p_rt.add_argument("--complexity", default="M", choices=("XS", "S", "XS/S", "M", "L", "XL", "L/XL"))
     p_rt.add_argument("--certainty", default="bounded", choices=("bounded", "unknown", "forensics", "architecture", "adversarial"))
-    p_rt.add_argument("--session-mode", default="burst", choices=("burst", "interactive"))
+    p_rt.add_argument("--session-mode", default="burst", choices=("burst", "interactive", "swarm"))
     p_rt.add_argument("--budget", default="balanced", choices=("balanced", "quota_safe", "first_pass_clean", "max_quality"))
     p_rt.add_argument("--attempt1-test-failed", action="store_true")
     p_rt.add_argument("--attempt1-lint-only", action="store_true")

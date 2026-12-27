@@ -216,10 +216,29 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
         self.assertEqual((r_thrash["recommended_model"], r_thrash["recommended_effort"]), ("gemini-neon", "high"))
 
         r_val = recommend_model(complexity="M", certainty="bounded", session_mode="burst")
-        self.assertEqual((r_val["recommended_model"], r_val["recommended_effort"]), ("gemini-helium", "medium"))
+        self.assertEqual((r_val["recommended_model"], r_val["recommended_effort"]), ("gemini-neon", "medium"))
+
+        r_xs = recommend_model(complexity="XS/S", certainty="bounded", session_mode="burst")
+        self.assertEqual((r_xs["recommended_model"], r_xs["recommended_effort"]), ("gemini-neon", "medium"))
+
+        r_swarm = recommend_model(complexity="M", certainty="bounded", session_mode="swarm")
+        self.assertEqual((r_swarm["recommended_model"], r_swarm["recommended_effort"]), ("gemini-neon", "high"))
+        self.assertEqual(r_swarm["action"], "start_swarm_worker")
+
+        r_swarm_clean = recommend_model(
+            complexity="M", certainty="bounded", session_mode="swarm", budget_priority="first_pass_clean"
+        )
+        self.assertEqual((r_swarm_clean["recommended_model"], r_swarm_clean["recommended_effort"]), ("gemini-carbon", "low"))
 
         r_inter = recommend_model(complexity="M", certainty="bounded", session_mode="interactive")
         self.assertEqual(r_inter["recommended_model"], "gemini-neon")
+
+        # Never recommend gemini-helium by default across standard complexity/session-mode combinations
+        for comp in ("XS/S", "M", "L/XL"):
+            for mode in ("burst", "interactive", "swarm"):
+                for budget in ("balanced", "quota_safe", "first_pass_clean", "max_quality"):
+                    rec = recommend_model(complexity=comp, certainty="bounded", session_mode=mode, budget_priority=budget)
+                    self.assertNotEqual(rec["recommended_model"], "gemini-helium")
 
         # Verify fail-open hook ingestion
         with tempfile.TemporaryDirectory() as tmp:
