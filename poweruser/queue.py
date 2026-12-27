@@ -41,7 +41,10 @@ from poweruser._queue_lifecycle import (
     cleanup_push_issue_labels,
     create_git_worktree,
     is_active_claim_label,
+    load_pr_body_file as load_pr_body_file,
+    load_pr_metadata_from_event_file as load_pr_metadata_from_event_file,
     prepare_worktree_plan,
+    resolve_sync_pr_inputs as resolve_sync_pr_inputs,
     rollback_git_worktree,
     sync_pr_issue_lifecycle,
 )
@@ -1844,8 +1847,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--with-host-resources", action="store_true")
 
     p_sync_pr = sub.add_parser("sync-pr-issues")
-    p_sync_pr.add_argument("--pr-title", default=None, help="PR title (defaults to PR_TITLE env var)")
-    p_sync_pr.add_argument("--pr-body", default=None, help="PR body (defaults to PR_BODY env var)")
+    p_sync_pr.add_argument(
+        "--pr-title",
+        default=None,
+        help="PR title (overrides --github-event-path, PR_TITLE env var, and GITHUB_EVENT_PATH)",
+    )
+    p_sync_pr.add_argument(
+        "--pr-body",
+        default=None,
+        help="PR body (overrides --github-event-path, PR_BODY env var, and GITHUB_EVENT_PATH)",
+    )
+    p_sync_pr.add_argument(
+        "--pr-body-file",
+        default=None,
+        help="Path to a UTF-8 file containing the PR body (avoids Linux MAX_ARG_STRLEN / E2BIG)",
+    )
+    p_sync_pr.add_argument(
+        "--github-event-path",
+        "--event-path",
+        dest="github_event_path",
+        default=None,
+        help=(
+            "Path to GitHub Actions webhook event JSON (reads pull_request.title and pull_request.body; "
+            "explicit flag overrides PR_TITLE/PR_BODY env vars; auto-read from GITHUB_EVENT_PATH when "
+            "--pr-body, --pr-body-file, and PR_BODY are unset)"
+        ),
+    )
     p_sync_pr.add_argument("--pr-open-label", default="pr-open:local")
     p_sync_pr.add_argument("--remote-pr-open-label", default="pr-open:remote")
 
@@ -2018,8 +2045,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 **({"host_resources": probe_host_resources()} if args.with_host_resources else {}),
             }
         elif args.command == "sync-pr-issues":
-            pr_title = args.pr_title if args.pr_title is not None else os.environ.get("PR_TITLE", "")
-            pr_body = args.pr_body if args.pr_body is not None else os.environ.get("PR_BODY", "")
+            pr_title, pr_body = resolve_sync_pr_inputs(
+                pr_title=args.pr_title,
+                pr_body=args.pr_body,
+                pr_body_file=args.pr_body_file,
+                github_event_path=args.github_event_path,
+            )
             out = sync_pr_issue_lifecycle(
                 tracker,
                 pr_title=pr_title,

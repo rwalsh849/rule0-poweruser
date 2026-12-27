@@ -8,9 +8,14 @@ Owned by `queue_tracker` (`rule0/_queue_*.py`). Depends strictly on `rule0.confi
 from __future__ import annotations
 
 from contextlib import suppress
+import errno
+import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
+import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from poweruser._queue_spec_first import (
@@ -509,6 +514,163 @@ def _is_skippable_issue_not_found(exc: WorkQueueError) -> bool:
     if status == 404:
         return True
     return "http 404" in msg or ("issue #" in msg and "not found" in msg)
+
+
+_DARWIN_OS_SYMLINK_DIRS = frozenset({"/tmp", "/var", "/etc"})
+
+
+def _reject_symlinked_ancestors(path: Path, *, label: str, display: str) -> None:
+    """Fail closed if any non-OS-alias ancestor directory of `path` is a symlink."""
+    cur = path.parent
+    while cur and cur != cur.parent:
+        if cur.is_symlink():
+            if not (sys.platform == "darwin" and cur.as_posix() in _DARWIN_OS_SYMLINK_DIRS):
+                raise WorkQueueError(
+                    f"Fail-closed: refusing to read {label} through symlinked directory ({cur}): {display}"
+                )
+        cur = cur.parent
+
+
+def _read_non_symlink_text_file(raw_path: str, *, label: str) -> str:
+    if not isinstance(raw_path, str):
+        raise WorkQueueError(f"Fail-closed: {label} must be a path string.")
+    if any(ch in raw_path for ch in ("\x00", "\n", "\r")):
+        raise WorkQueueError(f"Fail-closed: invalid control character in {label}: {raw_path!r}")
+    clean = raw_path.strip()
+    if not clean:
+        raise WorkQueueError(f"Fail-closed: {label} path must be non-empty.")
+    path = Path(clean)
+    if path.is_symlink():
+        raise WorkQueueError(f"Fail-closed: refusing to read symlinked {label}: {clean}")
+    _reject_symlinked_ancestors(path, label=label, display=clean)
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(clean, open_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise WorkQueueError(f"Fail-closed: refusing to read symlinked {label}: {clean}") from exc
+        if exc.errno == errno.ENOENT:
+            raise WorkQueueError(f"Fail-closed: {label} does not exist: {clean}") from exc
+        raise WorkQueueError(f"Fail-closed: failed opening {label} ({clean}): {exc}") from exc
+
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkQueueError(f"Fail-closed: {label} is not a regular file: {clean}")
+        fh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with fh:
+            raw_bytes = fh.read()
+    except WorkQueueError:
+        raise
+    except OSError as exc:
+        raise WorkQueueError(f"Fail-closed: failed reading {label} ({clean}): {exc}") from exc
+    finally:
+        if fd_owned:
+            with suppress(OSError):
+                os.close(fd)
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise WorkQueueError(f"Fail-closed: invalid UTF-8 in {label} ({clean}): {exc}") from exc
+
+
+def load_pr_body_file(raw_path: str) -> str:
+    """Read a PR body from a non-symlink UTF-8 regular file (fail-closed)."""
+    return _read_non_symlink_text_file(raw_path, label="--pr-body-file")
+
+
+def load_pr_metadata_from_event_file(
+    raw_path: str,
+    *,
+    label: str = "--github-event-path",
+) -> Tuple[str, str]:
+    """Read `(pr_title, pr_body)` from a GitHub Actions webhook event JSON file (fail-closed)."""
+    raw_text = _read_non_symlink_text_file(raw_path, label=label)
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise WorkQueueError(f"Fail-closed: malformed JSON in {label} ({raw_path}): {exc}") from exc
+    if not isinstance(payload, Mapping):
+        raise WorkQueueError(f"Fail-closed: {label} ({raw_path}) must contain a JSON object.")
+    pr_obj = payload.get("pull_request")
+    if not isinstance(pr_obj, Mapping):
+        raise WorkQueueError(f"Fail-closed: {label} ({raw_path}) is missing a 'pull_request' object.")
+    if "title" not in pr_obj or not isinstance(pr_obj["title"], str):
+        raise WorkQueueError(f"Fail-closed: {label} ({raw_path}) pull_request.title must be a string.")
+    if "body" not in pr_obj or (pr_obj["body"] is not None and not isinstance(pr_obj["body"], str)):
+        raise WorkQueueError(f"Fail-closed: {label} ({raw_path}) pull_request.body must be a string or null.")
+    return (pr_obj["title"], pr_obj["body"] or "")
+
+
+def resolve_sync_pr_inputs(
+    *,
+    pr_title: Optional[str] = None,
+    pr_body: Optional[str] = None,
+    pr_body_file: Optional[str] = None,
+    github_event_path: Optional[str] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Tuple[str, str]:
+    """Resolve `(pr_title, pr_body)` for `sync-pr-issues` without requiring env-var body passing.
+
+    Precedence:
+      - Title: explicit `--pr-title` > explicit `--github-event-path` > `PR_TITLE` env >
+        implicit `GITHUB_EVENT_PATH` env > `""`.
+      - Body: explicit `--pr-body-file` / `--pr-body` (mutually exclusive) > explicit
+        `--github-event-path` > `PR_BODY` env > implicit `GITHUB_EVENT_PATH` env > `""`.
+      - Implicit `GITHUB_EVENT_PATH` env fallback activates only when `--github-event-path`,
+        `--pr-body`, `--pr-body-file`, and `PR_BODY` are all unset.
+    """
+    env = os.environ if environ is None else environ
+    if pr_body is not None and pr_body_file is not None:
+        raise WorkQueueError("Fail-closed: cannot specify both --pr-body and --pr-body-file.")
+
+    explicit_event_title: Optional[str] = None
+    explicit_event_body: Optional[str] = None
+    implicit_event_title: Optional[str] = None
+    implicit_event_body: Optional[str] = None
+
+    if github_event_path is not None:
+        explicit_event_title, explicit_event_body = load_pr_metadata_from_event_file(
+            github_event_path,
+            label="--github-event-path",
+        )
+    elif pr_body is None and pr_body_file is None and "PR_BODY" not in env:
+        raw_env_event = env.get("GITHUB_EVENT_PATH")
+        if raw_env_event is not None and raw_env_event != "":
+            implicit_event_title, implicit_event_body = load_pr_metadata_from_event_file(
+                raw_env_event,
+                label="GITHUB_EVENT_PATH",
+            )
+
+    if pr_title is not None:
+        resolved_title = pr_title
+    elif explicit_event_title is not None:
+        resolved_title = explicit_event_title
+    elif "PR_TITLE" in env:
+        resolved_title = str(env["PR_TITLE"])
+    elif implicit_event_title is not None:
+        resolved_title = implicit_event_title
+    else:
+        resolved_title = ""
+
+    if pr_body_file is not None:
+        resolved_body = load_pr_body_file(pr_body_file)
+    elif pr_body is not None:
+        resolved_body = pr_body
+    elif explicit_event_body is not None:
+        resolved_body = explicit_event_body
+    elif "PR_BODY" in env:
+        resolved_body = str(env["PR_BODY"])
+    elif implicit_event_body is not None:
+        resolved_body = implicit_event_body
+    else:
+        resolved_body = ""
+
+    return resolved_title, resolved_body
 
 
 def sync_pr_issue_lifecycle(
