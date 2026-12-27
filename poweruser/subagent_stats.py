@@ -26,7 +26,9 @@ from poweruser._subagent_metadata import (
     build_spawn_index,
     extract_repo_alias_from_text,
     extract_swarm_worker_self_role,
+    infer_live_task_type,
     normalize_repo_alias,
+    normalize_requested_model_label,
     repair_parent_cycles_in_db,
     resolve_canonical_repo_alias,
 )
@@ -116,7 +118,13 @@ CREATE TABLE IF NOT EXISTS subagent_sessions (
     ablation_arm TEXT,
     arch_invariants_passed INTEGER,
     exploration_turns_before_first_edit INTEGER,
-    files_read_before_first_edit INTEGER
+    files_read_before_first_edit INTEGER,
+    failed_command_count INTEGER NOT NULL DEFAULT 0,
+    tool_error_count INTEGER NOT NULL DEFAULT 0,
+    hook_deny_count INTEGER NOT NULL DEFAULT 0,
+    followup_message_count INTEGER NOT NULL DEFAULT 0,
+    model_switched INTEGER NOT NULL DEFAULT 0,
+    distinct_models_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_model_effort ON subagent_sessions(model_family, effort_tier);
@@ -160,8 +168,26 @@ DEFAULT_PRICING_PROFILES: tuple[tuple[str, str, str, float, float, float], ...] 
 )
 
 _SENDER_RE = re.compile(r"sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+_MESSAGE_ENVELOPE_RE = re.compile(r"\[Message\]\s+(?P<header>[^\n]*?)\bcontent=(?P<body>.*)", re.DOTALL)
+_AGENT_SENDER_RE = re.compile(r"\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![/\w-])")
+_SYSTEM_SENDER_RE = re.compile(r"\bsender=system(?:\s|$)")
+_EVENT_HEADER_PREFIX = r"^(?:(?:Created At|Completed At):[^\n]*\n)*"
+_GENERIC_HOOK_DENY_RE = re.compile(
+    _EVENT_HEADER_PREFIX + r"Encountered error in step execution:\s*tool call denied by pre-tool hook:"
+)
+_GENERIC_TOOL_ERR_RE = re.compile(
+    _EVENT_HEADER_PREFIX + r"Encountered error in (?:tool|step) execution:"
+)
+_GENERIC_CMD_FAIL_RE = re.compile(
+    _EVENT_HEADER_PREFIX + r"Command exited with code ([1-9]\d*)\."
+)
+_BG_TASK_CMD_FAIL_RE = re.compile(
+    r"finished with result:\s*\n(?:Duration:[^\n]*\n)?Command exited with code ([1-9]\d*)\."
+)
+_SWARM_WAKE_MARKER = "[swarm] new board message"
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _EFFORT_SUFFIX_RE = re.compile(r"[-_](low|medium|high|xhigh)$", re.IGNORECASE)
+_ACTIVE_GAP_THRESHOLD_SECONDS = 180.0
 
 
 class SubagentStatsError(RuntimeError):
@@ -183,6 +209,12 @@ def open_db(db_path: Path) -> sqlite3.Connection:
         ("arch_invariants_passed", "INTEGER"),
         ("exploration_turns_before_first_edit", "INTEGER"),
         ("files_read_before_first_edit", "INTEGER"),
+        ("failed_command_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("tool_error_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("hook_deny_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("followup_message_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("model_switched", "INTEGER NOT NULL DEFAULT 0"),
+        ("distinct_models_json", "TEXT NOT NULL DEFAULT '[]'"),
     ):
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE subagent_sessions ADD COLUMN {col_name} {col_ddl}")
@@ -205,9 +237,9 @@ def _parse_iso_ts(raw: Any) -> float | None:
 
 def parse_model_family_and_effort(model_id: str | None) -> tuple[str, str]:
     """Normalize a raw API model string (e.g. `gemini-4-neon-high`) into `(family, effort)`."""
-    if not model_id:
+    if not model_id or not isinstance(model_id, str) or not model_id.strip():
         return ("unknown", "unknown")
-    norm = model_id.strip().lower()
+    norm = re.sub(r"-tiered$", "", model_id.strip().lower())
     effort = "unknown"
     m = _EFFORT_SUFFIX_RE.search(norm)
     if m:
@@ -215,9 +247,10 @@ def parse_model_family_and_effort(model_id: str | None) -> tuple[str, str]:
         base = norm[: m.start()]
     else:
         base = norm
-    # Collapse major version prefix like `gemini-4-carbon` -> `gemini-carbon` for stable cross-version grouping
+    # Collapse major version prefix like `gemini-4-carbon` -> `gemini-carbon` and `-tiered` variants
     family = re.sub(r"^gemini-\d+(?:\.\d+)?-", "gemini-", base)
-    return (family, effort)
+    family = re.sub(r"-tiered$", "", family)
+    return (family or "unknown", effort)
 
 
 def _anonymize_repo_label(raw_repo: str | None, *, anonymize: bool, forbidden_tokens: Sequence[str] = ()) -> str | None:
@@ -268,6 +301,12 @@ def parse_transcript_metrics(
     tool_calls_count = 0
     tool_counts: Counter[str] = Counter()
     error_events = 0
+    failed_command_count = 0
+    tool_error_count = 0
+    hook_deny_count = 0
+    followup_message_count = 0
+    distinct_models: list[str] = []
+    seen_models: set[str] = set()
     in_unc = 0
     ca_read = 0
     out_tok = 0
@@ -334,10 +373,34 @@ def parse_transcript_metrics(
         if not isinstance(o, dict):
             continue
 
-        if o.get("type") == "ERROR_MESSAGE":
+        ev_type = o.get("type")
+        if ev_type == "ERROR_MESSAGE":
             error_events += 1
         content = str(o.get("content") or "")
-        if llm_turns == 0 and (o.get("source") == "USER_EXPLICIT" or o.get("type") == "USER_INPUT"):
+        if content:
+            if ev_type == "GENERIC":
+                if _GENERIC_HOOK_DENY_RE.match(content):
+                    hook_deny_count += 1
+                elif _GENERIC_TOOL_ERR_RE.match(content):
+                    tool_error_count += 1
+                elif _GENERIC_CMD_FAIL_RE.match(content):
+                    failed_command_count += 1
+            elif ev_type == "SYSTEM_MESSAGE":
+                env_m = _MESSAGE_ENVELOPE_RE.search(content)
+                if env_m:
+                    msg_header = env_m.group("header")
+                    msg_body = env_m.group("body").lstrip()
+                    is_bg_task = msg_body.startswith('Task id "') and "finished with result:" in msg_body[:200]
+                    if is_bg_task:
+                        if _BG_TASK_CMD_FAIL_RE.search(msg_body[:400]):
+                            failed_command_count += 1
+                    elif llm_turns > 0:
+                        ag_match = _AGENT_SENDER_RE.search(msg_header)
+                        if ag_match and ag_match.group(1) != cid:
+                            followup_message_count += 1
+                        elif _SYSTEM_SENDER_RE.search(msg_header) and msg_body.startswith(_SWARM_WAKE_MARKER):
+                            followup_message_count += 1
+        if llm_turns == 0 and (o.get("source") == "USER_EXPLICIT" or ev_type == "USER_INPUT"):
             is_user_root = True
         if llm_turns == 0 and not is_user_root:
             if inferred_parent is None and "sender=" in content:
@@ -363,9 +426,14 @@ def parse_transcript_metrics(
             if "Attempt 3" in content or "Attempt 2/3 FAILED" in content:
                 attempt_idx = max(attempt_idx, 3)
 
-        if o.get("type") == "PLANNER_RESPONSE" and "input_tokens" in o:
+        if ev_type == "PLANNER_RESPONSE" and "input_tokens" in o:
             llm_turns += 1
-            actual_model_id = str(o.get("model") or actual_model_id or "") or None
+            turn_model = str(o.get("model") or "").strip()
+            if turn_model:
+                actual_model_id = turn_model
+                if turn_model not in seen_models:
+                    seen_models.add(turn_model)
+                    distinct_models.append(turn_model)
             it = int(o.get("input_tokens") or 0)
             ct = int(o.get("cache_read_tokens") or 0)
             ot = int(o.get("output_tokens") or 0)
@@ -448,9 +516,17 @@ def parse_transcript_metrics(
     final_ctx = ctx_list[-1] if ctx_list else 0
 
     wall_sec = (ts_list[-1] - ts_list[0]) if len(ts_list) >= 2 else 0.0
-    active_sec = sum(min(ts_list[i] - ts_list[i - 1], 180.0) for i in range(1, len(ts_list)) if ts_list[i] >= ts_list[i - 1])
+    active_sec = sum(
+        ts_list[i] - ts_list[i - 1]
+        for i in range(1, len(ts_list))
+        if 0.0 <= (ts_list[i] - ts_list[i - 1]) < _ACTIVE_GAP_THRESHOLD_SECONDS
+    )
     a1_ts = att_stats[1]["ts"]
-    a1_active_sec = sum(min(a1_ts[i] - a1_ts[i - 1], 180.0) for i in range(1, len(a1_ts)) if a1_ts[i] >= a1_ts[i - 1])
+    a1_active_sec = sum(
+        a1_ts[i] - a1_ts[i - 1]
+        for i in range(1, len(a1_ts))
+        if 0.0 <= (a1_ts[i] - a1_ts[i - 1]) < _ACTIVE_GAP_THRESHOLD_SECONDS
+    )
 
     a1 = att_stats[1]
     model_family, effort_tier = parse_model_family_and_effort(actual_model_id)
@@ -462,6 +538,11 @@ def parse_transcript_metrics(
 
     if inferred_subagent_type is None and inferred_parent is not None and ("read_board" in tool_counts or "swarm_wait" in tool_counts):
         inferred_subagent_type = "swarm_worker"
+
+    inferred_task_type = ev.get("task_type") or infer_live_task_type(inferred_role, inferred_subagent_type)
+    norm_req_model = normalize_requested_model_label(ev.get("requested_model_label") or requested_model_label)
+    if norm_req_model is None and inferred_subagent_type in {"research", "browser", "self"}:
+        norm_req_model = "inherit"
 
     safe_repo = _anonymize_repo_label(
         str(ev.get("repo_alias") or inferred_repo or "") or None,
@@ -479,12 +560,12 @@ def parse_transcript_metrics(
         "run_id": ev.get("run_id"),
         "task_id": ev.get("task_id"),
         "complexity_tier": ev.get("complexity_tier"),
-        "task_type": ev.get("task_type"),
+        "task_type": inferred_task_type,
         "had_historical_rework": int(bool(ev["had_historical_rework"])) if "had_historical_rework" in ev else None,
         "model_id": actual_model_id,
         "model_family": model_family,
         "effort_tier": effort_tier,
-        "requested_model_label": ev.get("requested_model_label") or requested_model_label,
+        "requested_model_label": norm_req_model,
         "started_at_utc": started_at,
         "ended_at_utc": ended_at,
         "wall_seconds": round(wall_sec, 2),
@@ -552,6 +633,12 @@ def parse_transcript_metrics(
         "files_read_before_first_edit": int(ev["files_read_before_first_edit"])
         if ev.get("files_read_before_first_edit") is not None
         else (files_read_before_edit if seen_first_edit else None),
+        "failed_command_count": failed_command_count,
+        "tool_error_count": tool_error_count,
+        "hook_deny_count": hook_deny_count,
+        "followup_message_count": followup_message_count,
+        "model_switched": 1 if len(distinct_models) > 1 else 0,
+        "distinct_models_json": json.dumps(distinct_models),
     }
 
 
@@ -630,6 +717,12 @@ _SESSION_COLUMNS: tuple[str, ...] = (
     "arch_invariants_passed",
     "exploration_turns_before_first_edit",
     "files_read_before_first_edit",
+    "failed_command_count",
+    "tool_error_count",
+    "hook_deny_count",
+    "followup_message_count",
+    "model_switched",
+    "distinct_models_json",
 )
 
 
@@ -770,7 +863,10 @@ def repair_db_metadata(
         rows = conn.execute(
             """
             SELECT conversation_id, parent_conversation_id, role, subagent_type, repo_alias,
-                   requested_model_label, transcript_path, source_kind
+                   task_type, model_id, model_family, effort_tier, requested_model_label,
+                   active_seconds, attempt1_active_seconds,
+                   failed_command_count, tool_error_count, hook_deny_count, followup_message_count,
+                   model_switched, distinct_models_json, transcript_path, source_kind
             FROM subagent_sessions
             WHERE source_kind IN ('live_hook', 'live_sync')
             """
@@ -796,7 +892,21 @@ def repair_db_metadata(
             new_role: str | None = row["role"]
             new_type: str | None = row["subagent_type"]
             new_repo: str | None = normalize_repo_alias(row["repo_alias"])
-            new_req_model: str | None = row["requested_model_label"]
+            new_task_type: str | None = row["task_type"]
+            new_model_family, new_effort_tier = parse_model_family_and_effort(row["model_id"])
+            if new_model_family == "unknown" and row["model_family"]:
+                new_model_family = row["model_family"]
+            if new_effort_tier == "unknown" and row["effort_tier"]:
+                new_effort_tier = row["effort_tier"]
+            new_req_model: str | None = normalize_requested_model_label(row["requested_model_label"])
+            new_active_sec = row["active_seconds"]
+            new_a1_active_sec = row["attempt1_active_seconds"]
+            new_failed_cmds = int(row["failed_command_count"] or 0)
+            new_tool_errs = int(row["tool_error_count"] or 0)
+            new_hook_denies = int(row["hook_deny_count"] or 0)
+            new_followups = int(row["followup_message_count"] or 0)
+            new_model_switched = int(row["model_switched"] or 0)
+            new_distinct_models = str(row["distinct_models_json"] or "[]")
 
             if tpath is not None:
                 parsed = parse_transcript_metrics(
@@ -816,7 +926,17 @@ def repair_db_metadata(
                     new_role = parsed["role"] or new_role
                     new_type = parsed["subagent_type"] or new_type
                     new_repo = parsed["repo_alias"]
+                    new_model_family = parsed["model_family"]
+                    new_effort_tier = parsed["effort_tier"]
                     new_req_model = parsed["requested_model_label"] or new_req_model
+                    new_active_sec = parsed["active_seconds"]
+                    new_a1_active_sec = parsed["attempt1_active_seconds"]
+                    new_failed_cmds = int(parsed["failed_command_count"])
+                    new_tool_errs = int(parsed["tool_error_count"])
+                    new_hook_denies = int(parsed["hook_deny_count"])
+                    new_followups = int(parsed["followup_message_count"])
+                    new_model_switched = int(parsed["model_switched"])
+                    new_distinct_models = str(parsed["distinct_models_json"])
             else:
                 if spawn_meta:
                     new_parent = spawn_meta.get("parent_conversation_id") or new_parent
@@ -828,7 +948,7 @@ def repair_db_metadata(
                             anonymize=anonymize_repo,
                             forbidden_tokens=forbidden_tokens,
                         )
-                    new_req_model = spawn_meta.get("requested_model_label") or new_req_model
+                    new_req_model = normalize_requested_model_label(spawn_meta.get("requested_model_label")) or new_req_model
                 elif new_repo is not None:
                     new_repo = _anonymize_repo_label(
                         new_repo,
@@ -836,12 +956,27 @@ def repair_db_metadata(
                         forbidden_tokens=forbidden_tokens,
                     )
 
+            new_task_type = infer_live_task_type(new_role, new_type) or new_task_type
+            if new_req_model is None and new_type in {"research", "browser", "self"}:
+                new_req_model = "inherit"
+
             changed = (
                 new_parent != row["parent_conversation_id"]
                 or new_role != row["role"]
                 or new_type != row["subagent_type"]
                 or new_repo != row["repo_alias"]
+                or new_task_type != row["task_type"]
+                or new_model_family != row["model_family"]
+                or new_effort_tier != row["effort_tier"]
                 or new_req_model != row["requested_model_label"]
+                or new_active_sec != row["active_seconds"]
+                or new_a1_active_sec != row["attempt1_active_seconds"]
+                or new_failed_cmds != int(row["failed_command_count"] or 0)
+                or new_tool_errs != int(row["tool_error_count"] or 0)
+                or new_hook_denies != int(row["hook_deny_count"] or 0)
+                or new_followups != int(row["followup_message_count"] or 0)
+                or new_model_switched != int(row["model_switched"] or 0)
+                or new_distinct_models != str(row["distinct_models_json"] or "[]")
             )
             if changed:
                 conn.execute(
@@ -851,10 +986,39 @@ def repair_db_metadata(
                         role = ?,
                         subagent_type = ?,
                         repo_alias = ?,
-                        requested_model_label = ?
+                        task_type = ?,
+                        model_family = ?,
+                        effort_tier = ?,
+                        requested_model_label = ?,
+                        active_seconds = ?,
+                        attempt1_active_seconds = ?,
+                        failed_command_count = ?,
+                        tool_error_count = ?,
+                        hook_deny_count = ?,
+                        followup_message_count = ?,
+                        model_switched = ?,
+                        distinct_models_json = ?
                     WHERE conversation_id = ?
                     """,
-                    (new_parent, new_role, new_type, new_repo, new_req_model, cid),
+                    (
+                        new_parent,
+                        new_role,
+                        new_type,
+                        new_repo,
+                        new_task_type,
+                        new_model_family,
+                        new_effort_tier,
+                        new_req_model,
+                        new_active_sec,
+                        new_a1_active_sec,
+                        new_failed_cmds,
+                        new_tool_errs,
+                        new_hook_denies,
+                        new_followups,
+                        new_model_switched,
+                        new_distinct_models,
+                        cid,
+                    ),
                 )
                 counts["repaired"] += 1
 
@@ -941,7 +1105,10 @@ def generate_report(
                 ROUND(AVG(completeness_score), 3) AS mean_completeness,
                 SUM(CASE WHEN final_gates_passed = 0 THEN 1 ELSE 0 END) AS gate_exhaustions,
                 SUM(cold_cache_wipes_after_5m) AS cold_wipes_5m,
-                SUM(idle_gaps_ge_5m_count) AS idle_gaps_5m
+                SUM(idle_gaps_ge_5m_count) AS idle_gaps_5m,
+                ROUND(AVG(failed_command_count), 1) AS mean_failed_cmds,
+                ROUND(AVG(hook_deny_count), 2) AS mean_hook_denies,
+                ROUND(AVG(followup_message_count), 1) AS mean_followups
             FROM subagent_sessions
             {where_sql}
             GROUP BY model_family, effort_tier

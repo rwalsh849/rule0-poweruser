@@ -16,10 +16,17 @@ from poweruser.config import (
     resolve_subagent_db_path,
 )
 from poweruser.rule0_plugin import create_plugin
-from poweruser.subagent_hook import handle_hook_payload
+from poweruser.subagent_hook import (
+    ANTIGRAVITY_SUBAGENT_HOOK_KEY,
+    build_antigravity_subagent_hook_command,
+    handle_hook_payload,
+    install_antigravity_subagent_hook,
+)
 from poweruser.subagent_stats import (
     generate_report,
+    infer_live_task_type,
     normalize_repo_alias,
+    normalize_requested_model_label,
     open_db,
     parse_model_family_and_effort,
     parse_transcript_metrics,
@@ -523,6 +530,444 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
             finally:
                 conn.close()
             self.assertEqual(remaining, {sub_cid, swarm_cid})
+
+    def test_live_quality_counters_active_seconds_sleep_exclusion_task_type_and_model_normalization(self) -> None:
+        # 1. Model family `-tiered` collapse + requested label canonicalization + task_type taxonomy
+        self.assertEqual(parse_model_family_and_effort("gemini-4-hydrogen-tiered-high"), ("gemini-hydrogen", "high"))
+        self.assertEqual(parse_model_family_and_effort("gemini-4-hydrogen-high-tiered"), ("gemini-hydrogen", "high"))
+        self.assertEqual(parse_model_family_and_effort("   "), ("unknown", "unknown"))
+        self.assertEqual(normalize_requested_model_label("Gemini 4 Neon (High)"), "Gemini Neon (High)")
+        self.assertEqual(normalize_requested_model_label("Gemini 4 Hydrogen (Medium)"), "Gemini Hydrogen (Medium)")
+        self.assertEqual(normalize_requested_model_label("INHERIT"), "inherit")
+        self.assertEqual(infer_live_task_type("Mode B Cold-Audit Reviewer (#1079)", "research"), "cold_diff_audit")
+        self.assertEqual(infer_live_task_type("Pre-Release Cold Auditor v2.3.0", "research"), "pre_release_audit")
+        self.assertEqual(infer_live_task_type("merge-train-4", "swarm_worker"), "merge_train")
+        self.assertEqual(infer_live_task_type("decision", "swarm_worker"), "decision_maker")
+        self.assertEqual(infer_live_task_type("worker-12", "swarm_worker"), "swarm_impl_worker")
+        self.assertEqual(infer_live_task_type("Rule0 2.3.0 Upgrade Worker", "self"), "upgrade_worker")
+        self.assertEqual(infer_live_task_type("Mobile Layout Inspector", "browser"), "browser_qa")
+        self.assertEqual(infer_live_task_type("Spec Author", "self"), "spec_author")
+        self.assertEqual(infer_live_task_type("Codebase Researcher", "research"), "codebase_research")
+        # Word-boundary negative assertions (must NOT misclassify substrings like "integrat"/"spec"/"adr")
+        self.assertEqual(infer_live_task_type("Integration Test Worker", "self"), "general_subagent")
+        self.assertEqual(infer_live_task_type("Security Specialist", "research"), "codebase_research")
+        self.assertEqual(infer_live_task_type("Code Inspector", "research"), "codebase_research")
+        self.assertEqual(infer_live_task_type("IP Address Parser", "self"), "general_subagent")
+
+        # 2. End-to-end transcript extraction: failed commands (excluding read_file false positives),
+        #    PreToolUse hook denies, tool errors, post-turn-1 followups (excluding background task finishes),
+        #    mid-session model switch, omitted invoke_subagent Model -> "inherit", and non-idle active_seconds.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            brain = root / "brain"
+            db_path = root / "stats.sqlite"
+            parent_cid = "aaaaaaaa-1111-1111-1111-111111111111"
+            child_cid = "bbbbbbbb-2222-2222-2222-222222222222"
+
+            # Parent transcript omits Model on invoke_subagent -> defaults to "inherit"
+            parent_tl = brain / parent_cid / ".system_generated" / "logs" / "transcript.jsonl"
+            parent_tl.parent.mkdir(parents=True)
+            parent_tl.write_text(
+                "\n".join(
+                    json.dumps(e)
+                    for e in (
+                        {
+                            "step_index": 0,
+                            "source": "USER_EXPLICIT",
+                            "type": "USER_INPUT",
+                            "created_at": "2026-12-27T01:00:00Z",
+                            "content": "Review repo github/demo_repo",
+                        },
+                        {
+                            "step_index": 1,
+                            "source": "MODEL",
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-27T01:00:05Z",
+                            "model": "gemini-4-neon-high",
+                            "input_tokens": 5000,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 200,
+                            "tool_calls": [
+                                {
+                                    "name": "invoke_subagent",
+                                    "args": {"Role": '"Cold Rule 0 Diff Auditor"', "TypeName": '"research"'},
+                                }
+                            ],
+                        },
+                        {
+                            "step_index": 2,
+                            "source": "MODEL",
+                            "type": "GENERIC",
+                            "created_at": "2026-12-27T01:00:06Z",
+                            "content": "Created the following subagent:\n" + json.dumps({"conversationId": child_cid}),
+                        },
+                    )
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            child_tl = brain / child_cid / ".system_generated" / "logs" / "transcript.jsonl"
+            child_tl.parent.mkdir(parents=True)
+            child_events = [
+                {
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-27T01:00:10Z",
+                    "content": f"<SYSTEM_MESSAGE>[Message] sender={parent_cid} content=Audit github/demo_repo</SYSTEM_MESSAGE>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-27T01:00:15Z",
+                    "model": "gemini-4-helium-medium",
+                    "input_tokens": 10000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 300,
+                    "tool_calls": [{"name": "run_command", "args": {}}],
+                },
+                # 1. Direct non-zero command exit -> failed_command_count += 1
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-12-27T01:00:20Z",
+                    "content": "Created At: 2026-12-27T01:00:16Z\nCompleted At: 2026-12-27T01:00:20Z\nCommand exited with code 1.\n\nCommand output:\nFAIL",
+                },
+                # 2. read_file and successful run_command stdout containing error strings MUST NOT increment counters
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-12-27T01:00:22Z",
+                    "content": "Created At: 2026-12-27T01:00:21Z\nCompleted At: 2026-12-27T01:00:22Z\nShowing lines 1-10 of 10\n1: Command exited with code 1.",
+                },
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-12-27T01:00:23Z",
+                    "content": (
+                        "Created At: 2026-12-27T01:00:22Z\nCompleted At: 2026-12-27T01:00:23Z\n"
+                        "Command exited with code 0.\n\nCommand output:\n"
+                        "Command exited with code 1.\n"
+                        "Encountered error in step execution: tool call denied by pre-tool hook: fake\n"
+                        "Encountered error in tool execution: fake\n"
+                    ),
+                },
+                # 3. PreToolUse hook deny -> hook_deny_count += 1 (NOT tool_error_count)
+                {
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-12-27T01:00:25Z",
+                    "content": "Created At: 2026-12-27T01:00:24Z\nEncountered error in step execution: tool call denied by pre-tool hook: [SpecPreEditContext]",
+                },
+                # 4. General tool execution error -> tool_error_count += 1
+                {
+                    "step_index": 5,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-12-27T01:00:28Z",
+                    "content": "Created At: 2026-12-27T01:00:27Z\nEncountered error in tool execution: target not found",
+                },
+                # 5. Turn 2 (+20s active)
+                {
+                    "step_index": 6,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-27T01:00:35Z",
+                    "model": "gemini-4-helium-medium",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 10000,
+                    "output_tokens": 250,
+                    "tool_calls": [{"name": "run_command", "args": {}}],
+                },
+                # 6. Background task failure -> failed_command_count += 1, NOT a coordinator followup;
+                #    background task exiting 0 whose stdout mentions sender=<parent_cid> or exit 1 MUST NOT false-positive.
+                {
+                    "step_index": 7,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-27T01:00:40Z",
+                    "content": f'<SYSTEM_MESSAGE>[Message] sender={child_cid}/task-1 content=Task id "{child_cid}/task-1" finished with result:\nDuration: 2s\nCommand exited with code 2.</SYSTEM_MESSAGE>',
+                },
+                {
+                    "step_index": 7,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-27T01:00:42Z",
+                    "content": f'<SYSTEM_MESSAGE>[Message] sender={child_cid}/task-2 content=Task id "{child_cid}/task-2" finished with result:\nDuration: 1s\nCommand exited with code 0.\nCommand output:\nsender={parent_cid} [swarm] new board message\nCommand exited with code 1.</SYSTEM_MESSAGE>',
+                },
+                # 7. Real coordinator follow-up message after 10-minute sleep -> followup_message_count += 1
+                {
+                    "step_index": 8,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-27T01:10:30Z",
+                    "content": f"<SYSTEM_MESSAGE>[Message] sender={parent_cid} content=Please fix the remaining edge case.</SYSTEM_MESSAGE>",
+                },
+                # 8. Turn 3 after 10-minute sleep (600s >= 180s -> MUST contribute 0s to active_seconds) with model switch!
+                {
+                    "step_index": 9,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-27T01:10:35Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 15000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 400,
+                    "tool_calls": [],
+                },
+            ]
+            child_tl.write_text("\n".join(json.dumps(e) for e in child_events) + "\n", encoding="utf-8")
+
+            sync_res = sync_brain_dir(db_path, brain, only_subagents=True, source_kind="live_sync")
+            self.assertEqual(sync_res["inserted"], 1)
+
+            conn = open_db(db_path)
+            try:
+                row = dict(conn.execute("SELECT * FROM subagent_sessions WHERE conversation_id = ?", (child_cid,)).fetchone())
+            finally:
+                conn.close()
+
+            self.assertEqual(row["task_type"], "cold_diff_audit")
+            self.assertEqual(row["requested_model_label"], "inherit")
+            self.assertEqual(row["failed_command_count"], 2)
+            self.assertEqual(row["hook_deny_count"], 1)
+            self.assertEqual(row["tool_error_count"], 1)
+            self.assertEqual(row["followup_message_count"], 1)
+            self.assertEqual(row["model_switched"], 1)
+            self.assertEqual(json.loads(row["distinct_models_json"]), ["gemini-4-helium-medium", "gemini-4-neon-high"])
+            # 10-minute idle sleep (600s) is excluded from active_seconds (only the 20s turn gap counts!)
+            self.assertAlmostEqual(row["wall_seconds"], 620.0, places=1)
+            self.assertAlmostEqual(row["active_seconds"], 20.0, places=1)
+
+            # Simulate legacy row with stale metrics and verify repair_db_metadata backfills all new columns cleanly
+            conn = open_db(db_path)
+            try:
+                conn.execute(
+                    """
+                    UPDATE subagent_sessions
+                    SET task_type = NULL,
+                        requested_model_label = 'Gemini 4 Neon (High)',
+                        model_family = 'gemini-hydrogen-tiered',
+                        active_seconds = 200.0,
+                        failed_command_count = 0,
+                        hook_deny_count = 0,
+                        tool_error_count = 0,
+                        followup_message_count = 0,
+                        model_switched = 0,
+                        distinct_models_json = '[]'
+                    WHERE conversation_id = ?
+                    """,
+                    (child_cid,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            rep_res = repair_db_metadata(db_path, brain)
+            self.assertEqual(rep_res["repaired"], 1)
+            conn = open_db(db_path)
+            try:
+                repaired = dict(conn.execute("SELECT * FROM subagent_sessions WHERE conversation_id = ?", (child_cid,)).fetchone())
+            finally:
+                conn.close()
+            self.assertEqual(repaired["task_type"], "cold_diff_audit")
+            self.assertEqual(repaired["requested_model_label"], "inherit")
+            self.assertEqual(repaired["model_family"], "gemini-neon")
+            self.assertAlmostEqual(repaired["active_seconds"], 20.0, places=1)
+            self.assertEqual(repaired["failed_command_count"], 2)
+            self.assertEqual(repaired["hook_deny_count"], 1)
+            self.assertEqual(repaired["tool_error_count"], 1)
+            self.assertEqual(repaired["followup_message_count"], 1)
+            self.assertEqual(repaired["model_switched"], 1)
+
+            # 3. Verify open_db() idempotently migrates a legacy v0.2.3 SQLite DB lacking the 6 new columns
+            legacy_db = root / "legacy_pre_v024.sqlite"
+            raw_conn = sqlite3.connect(str(legacy_db))
+            raw_conn.execute(
+                """
+                CREATE TABLE subagent_sessions (
+                    conversation_id TEXT PRIMARY KEY,
+                    parent_conversation_id TEXT,
+                    source_kind TEXT NOT NULL,
+                    role TEXT,
+                    subagent_type TEXT,
+                    repo_alias TEXT,
+                    run_id TEXT,
+                    complexity_tier TEXT,
+                    task_type TEXT,
+                    model_id TEXT,
+                    model_family TEXT,
+                    effort_tier TEXT,
+                    requested_model_label TEXT,
+                    started_at_utc TEXT,
+                    llm_turns INTEGER NOT NULL DEFAULT 1,
+                    tool_calls_count INTEGER NOT NULL DEFAULT 0,
+                    input_tokens_uncached INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_hit_rate REAL NOT NULL DEFAULT 0.0,
+                    peak_context_tokens INTEGER NOT NULL DEFAULT 0,
+                    mean_context_tokens REAL NOT NULL DEFAULT 0.0,
+                    final_context_tokens INTEGER NOT NULL DEFAULT 0,
+                    bcu_5x_10pct REAL NOT NULL DEFAULT 0.0,
+                    bcu_8x_10pct REAL NOT NULL DEFAULT 0.0,
+                    bcu_5x_25pct REAL NOT NULL DEFAULT 0.0,
+                    bcu_5x_50pct REAL NOT NULL DEFAULT 0.0,
+                    bcu_5x_nocache REAL NOT NULL DEFAULT 0.0,
+                    ingested_at_utc TEXT NOT NULL DEFAULT '2026-12-26T00:00:00Z'
+                )
+                """
+            )
+            raw_conn.commit()
+            raw_conn.close()
+            migrated_conn = open_db(legacy_db)
+            try:
+                cols = {r["name"] for r in migrated_conn.execute("PRAGMA table_info(subagent_sessions)").fetchall()}
+            finally:
+                migrated_conn.close()
+            for expected_col in (
+                "failed_command_count",
+                "tool_error_count",
+                "hook_deny_count",
+                "followup_message_count",
+                "model_switched",
+                "distinct_models_json",
+            ):
+                self.assertIn(expected_col, cols)
+
+    def test_subagent_hook_command_builder_installer_and_worktree_resolution(self) -> None:
+        import subprocess
+
+        # 1. Fail-closed validation on invalid venv_candidates
+        with self.assertRaises(TypeError):
+            build_antigravity_subagent_hook_command(".venv")
+        with self.assertRaises(TypeError):
+            build_antigravity_subagent_hook_command(b".venv")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            build_antigravity_subagent_hook_command({".venv": 1})  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            build_antigravity_subagent_hook_command([123])  # type: ignore[list-item]
+        with self.assertRaises(ValueError):
+            build_antigravity_subagent_hook_command([".venv\nrm -rf /"])
+        with self.assertRaises(ValueError):
+            build_antigravity_subagent_hook_command([".venv\x00"])
+
+        # 2. Bundled adapters/antigravity/hooks.json stays in sync with generator
+        repo_root = Path(__file__).resolve().parent.parent
+        bundled = json.loads((repo_root / "adapters" / "antigravity" / "hooks.json").read_text(encoding="utf-8"))
+        default_cmd = build_antigravity_subagent_hook_command()
+        self.assertEqual(bundled[ANTIGRAVITY_SUBAGENT_HOOK_KEY]["Stop"][0]["command"], default_cmd)
+
+        # 3. Installer preserves unrelated hook groups, is idempotent, and fails closed on corrupt/symlinked JSON
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            primary = base / "primary repo"
+            wt_dir = base / "worktrees" / "feat 1"
+            primary.mkdir(parents=True)
+            wt_dir.parent.mkdir(parents=True)
+            (primary / ".agents").mkdir()
+            hooks_file = primary / ".agents" / "hooks.json"
+            hooks_file.write_text(
+                json.dumps({"rule0-anti-hack-guard": {"Stop": [{"type": "command", "command": "echo keep"}]}}) + "\n",
+                encoding="utf-8",
+            )
+
+            rc1 = cli_main(["subagent-hook", "--install", "--repo-root", str(primary)])
+            self.assertEqual(rc1, 0)
+            after1 = hooks_file.read_text(encoding="utf-8")
+            rc2 = cli_main(["subagent-hook", "--install", "--repo-root", str(primary)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(hooks_file.read_text(encoding="utf-8"), after1)
+
+            parsed = json.loads(after1)
+            self.assertIn("rule0-anti-hack-guard", parsed)
+            self.assertEqual(len(parsed[ANTIGRAVITY_SUBAGENT_HOOK_KEY]["Stop"]), 1)
+            installed_cmd = parsed[ANTIGRAVITY_SUBAGENT_HOOK_KEY]["Stop"][0]["command"]
+            self.assertIn("poweruser-subagent-hook", installed_cmd)
+
+            # Corrupt JSON and nonexistent repo_root fail closed
+            bad_repo = base / "bad_json_repo"
+            (bad_repo / ".agents").mkdir(parents=True)
+            (bad_repo / ".agents" / "hooks.json").write_text("{corrupt", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                install_antigravity_subagent_hook(bad_repo)
+            with self.assertRaises(ValueError):
+                install_antigravity_subagent_hook(base / "does_not_exist_repo")
+
+            if os.name == "nt":
+                return
+
+            # Symlinked hooks.json and symlinked .agents dir fail closed
+            sym_repo = base / "sym_repo"
+            (sym_repo / ".agents").mkdir(parents=True)
+            (sym_repo / ".agents" / "hooks.json").symlink_to(hooks_file)
+            with self.assertRaises(ValueError):
+                install_antigravity_subagent_hook(sym_repo)
+
+            sym_dir_repo = base / "sym_dir_repo"
+            sym_dir_repo.mkdir()
+            (sym_dir_repo / ".agents").symlink_to(primary / ".agents")
+            with self.assertRaises(ValueError):
+                install_antigravity_subagent_hook(sym_dir_repo)
+
+            # POSIX sh -n syntax check across default, empty, and space/metacharacter venv candidates
+            for cand_cmd in (
+                default_cmd,
+                build_antigravity_subagent_hook_command([]),
+                build_antigravity_subagent_hook_command(["./my venv/", "dir;echo_pwn"]),
+            ):
+                syn = subprocess.run(["sh", "-n", "-c", cand_cmd], capture_output=True, text=True, check=False, timeout=5.0)
+                self.assertEqual(syn.returncode, 0, syn.stderr)
+
+            # Linked worktree resolves primary repo .venv/bin/poweruser-subagent-hook from cwd=.agents/ under minimal PATH
+            subprocess.run(["git", "-C", str(primary), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "config", "user.name", "Tester"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "add", ".agents/hooks.json"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "commit", "-m", "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(primary), "worktree", "add", "-b", "feat/1", str(wt_dir)], check=True, capture_output=True)
+
+            stub = primary / ".venv" / "bin" / "poweruser-subagent-hook"
+            stub.parent.mkdir(parents=True)
+            stub.write_text('#!/bin/sh\nprintf "prim-hook:%s\\n" "$*"\n', encoding="utf-8")
+            stub.chmod(0o755)
+
+            proc = subprocess.run(
+                ["sh", "-c", installed_cmd],
+                cwd=wt_dir / ".agents",
+                env={"PATH": "/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10.0,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), f"prim-hook:--repo-root {wt_dir}")
+
+            # When no poweruser binary/package is installed anywhere (even with a non-poweruser .venv/bin/python),
+            # the hook command degrades strictly fail-open: exit 0 and emits {"continue": true}.
+            stub.unlink()
+            fake_py = primary / ".venv" / "bin" / "python"
+            fake_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+            proc_failopen = subprocess.run(
+                ["sh", "-c", installed_cmd],
+                cwd=wt_dir / ".agents",
+                env={"PATH": "/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10.0,
+            )
+            self.assertEqual(proc_failopen.returncode, 0, proc_failopen.stderr)
+            self.assertEqual(json.loads(proc_failopen.stdout), {"continue": True})
 
 
 if __name__ == "__main__":

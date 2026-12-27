@@ -24,6 +24,63 @@ _WORKTREE_PATH_RE = re.compile(
 _REPO_HINT_RE = re.compile(r"(?<![.\w])(?:github|repos|projects)/([A-Za-z0-9_.-]+)")
 _SWARM_BOARD_ASSIGN_RE = re.compile(r"recorded on the board as #\d+ for @([A-Za-z0-9_-]+)")
 _SUBAGENT_CREATED_RE = re.compile(r"Created the following subagent:\s*(\{.*?\})", re.DOTALL)
+_GEMINI_VERSION_LABEL_RE = re.compile(r"^(Gemini)\s+\d+(?:\.\d+)?\s+", re.IGNORECASE)
+_SWARM_SLOT_ROLE_RE = re.compile(r"^worker(?:[-_]\d+)?$", re.IGNORECASE)
+_TASK_BROWSER_RE = re.compile(r"\b(?:browser|layout\s+inspector|ui\s+inspector)\b", re.IGNORECASE)
+_TASK_PRE_RELEASE_RE = re.compile(r"\b(?:pre[- ]?release|release\b.*\baudit)\b", re.IGNORECASE)
+_TASK_COLD_AUDIT_RE = re.compile(
+    r"\b(?:diff[- ]audit(?:or)?|cold[- ]audit(?:or)?|cold[- ]diff|mode\s+b|rule\s*0\s+audit|lft)\b",
+    re.IGNORECASE,
+)
+_TASK_MERGE_TRAIN_RE = re.compile(r"\b(?:merge[- ]train|integrator)\b", re.IGNORECASE)
+_TASK_DECISION_RE = re.compile(r"\bdecision\b", re.IGNORECASE)
+_TASK_UPGRADE_RE = re.compile(r"\b(?:upgrade|migrat(?:e|ion|or))\b", re.IGNORECASE)
+_TASK_SPEC_RE = re.compile(r"\b(?:spec(?:s|ification)?|sdid|adr|cap-\d*)\b", re.IGNORECASE)
+
+
+def normalize_requested_model_label(raw_label: str | None) -> str | None:
+    """Canonicalize requested model display labels (e.g. `Gemini 4 Neon (High)` -> `Gemini Neon (High)`)."""
+    if not raw_label or not isinstance(raw_label, str):
+        return None
+    cleaned = " ".join(raw_label.strip().split())
+    if not cleaned:
+        return None
+    if cleaned.lower() == "inherit":
+        return "inherit"
+    return _GEMINI_VERSION_LABEL_RE.sub(r"\1 ", cleaned)
+
+
+def infer_live_task_type(role: str | None, subagent_type: str | None) -> str | None:
+    """Derive a low-cardinality workload `task_type` from raw `role` and `subagent_type`."""
+    r = str(role or "").strip()
+    st = str(subagent_type or "").strip().lower()
+    if not r and not st:
+        return None
+    if st == "eval_worker":
+        return "eval_worker"
+    if st == "sdlc_worker":
+        return "sdlc_worker"
+    if st == "browser" or _TASK_BROWSER_RE.search(r):
+        return "browser_qa"
+    if _TASK_PRE_RELEASE_RE.search(r):
+        return "pre_release_audit"
+    if _TASK_COLD_AUDIT_RE.search(r):
+        return "cold_diff_audit"
+    if _TASK_MERGE_TRAIN_RE.search(r):
+        return "merge_train"
+    if _TASK_DECISION_RE.search(r):
+        return "decision_maker"
+    if _TASK_UPGRADE_RE.search(r):
+        return "upgrade_worker"
+    if _TASK_SPEC_RE.search(r):
+        return "spec_author"
+    if st == "swarm_worker" or _SWARM_SLOT_ROLE_RE.match(r):
+        return "swarm_impl_worker"
+    if st == "research":
+        return "codebase_research"
+    if st == "self" or r:
+        return "general_subagent"
+    return None
 
 _NON_REPO_SUFFIXES = frozenset(
     {
@@ -332,11 +389,12 @@ def extract_spawned_children_metadata(
                     continue
                 if tc.get("name") == "invoke_subagent":
                     args = tc.get("args") if isinstance(tc.get("args"), Mapping) else {}
+                    raw_model = _unquote_tool_arg(args.get("Model") or args.get("model"))
                     pending_invokes.append(
                         {
                             "role": _unquote_tool_arg(args.get("Role") or args.get("role")),
                             "subagent_type": _unquote_tool_arg(args.get("TypeName") or args.get("type_name")),
-                            "requested_model_label": _unquote_tool_arg(args.get("Model") or args.get("model")),
+                            "requested_model_label": normalize_requested_model_label(raw_model) or "inherit",
                         }
                     )
 
@@ -383,10 +441,9 @@ def extract_spawned_children_metadata(
                     "parent_conversation_id": eff_parent,
                     "role": str(res_obj.get("name") or "").strip() or None,
                     "subagent_type": "swarm_worker",
-                    "requested_model_label": str(
-                        res_obj.get("model_display_name") or res_obj.get("model") or ""
-                    ).strip()
-                    or None,
+                    "requested_model_label": normalize_requested_model_label(
+                        str(res_obj.get("model_display_name") or res_obj.get("model") or "").strip() or None
+                    ),
                     "repo_alias": ws_repo or parent_repo_alias,
                 }
 
