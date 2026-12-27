@@ -40,6 +40,8 @@ from poweruser._queue_lifecycle import (
     WORKTREE_HARD_BLOCKING_LABELS,
     cleanup_push_issue_labels,
     create_git_worktree,
+    extract_closing_issue_numbers as extract_closing_issue_numbers,
+    extract_pr_closing_issues as extract_pr_closing_issues,
     is_active_claim_label,
     load_pr_body_file as load_pr_body_file,
     load_pr_metadata_from_event_file as load_pr_metadata_from_event_file,

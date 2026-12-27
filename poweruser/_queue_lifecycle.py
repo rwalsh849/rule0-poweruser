@@ -497,6 +497,23 @@ def extract_closing_issue_numbers(
     return _extract_numeric_matches(cleaned, _CLOSING_ISSUE_RE, github_repo=github_repo)
 
 
+def extract_pr_closing_issues(
+    pr_title: str,
+    pr_body: str,
+    *,
+    github_repo: str = "",
+) -> List[int]:
+    """Parse strictly closing-keyword `#<N>` issue numbers from PR title and body (ignoring non-closing refs)."""
+    ordered: List[int] = []
+    seen: Set[int] = set()
+    for segment in (str(pr_title or ""), str(pr_body or "")):
+        for num in extract_closing_issue_numbers(segment, github_repo=github_repo):
+            if num not in seen:
+                seen.add(num)
+                ordered.append(num)
+    return ordered
+
+
 def _require_github_token_if_backend(tracker: IssueTrackerBackend) -> None:
     if tracker.backend_name == "github":
         token_val = getattr(tracker, "token", None)
@@ -684,8 +701,11 @@ def sync_pr_issue_lifecycle(
 ) -> Dict[str, Any]:
     """Fail-closed PR issue lifecycle gate and idempotent `pr-open:*` label synchronizer.
 
-    1. Parses `#<N>` issue references from ``pr_title`` and ``pr_body``.
-    2. Fails closed BEFORE mutating any issue if any referenced open issue carries
+    1. Parses strictly closing-keyword (`Closes|Fixes|Resolves #<N>`) issue references from
+       ``pr_title`` and ``pr_body``, leaving non-closing informational references (such as
+       ``Refs #<N>`` or ``Part of #<N>``) untouched so ``sync-pr-issues`` stays strictly
+       symmetric with ``cleanup-merged-issues``.
+    2. Fails closed BEFORE mutating any issue if any closing-keyword open issue carries
        ``blocked`` or ``needs-decision``.
     3. Idempotently applies ``pr_open_label`` (preserving ``pr-open:cloud`` or applying
        ``remote_pr_open_label`` on remote lanes, never leaving duplicate ``pr-open:*`` labels)
@@ -699,7 +719,7 @@ def sync_pr_issue_lifecycle(
     if not clean_remote_label.startswith("pr-open:") or len(clean_remote_label) <= len("pr-open:"):
         raise WorkQueueError(f"Invalid --remote-pr-open-label {remote_pr_open_label!r}; expected 'pr-open:<lane>'.")
 
-    issue_nums = extract_pr_referenced_issues(pr_title, pr_body, github_repo=github_repo)
+    issue_nums = extract_pr_closing_issues(pr_title, pr_body, github_repo=github_repo)
     if not issue_nums:
         return {
             "checked": [],
