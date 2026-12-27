@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.2 (2026-12-26)
+
+Drop-in patch release fixing subagent SQLite telemetry metadata hygiene (canonical `repo_alias`, cycle-free parent inference, `role`/`subagent_type` extraction, Antigravity camelCase `Stop` hook support, and `--repair-metadata` backfill) and suppressing spec-gap telemetry on automated `queue create` validation calls (PR #14).
+
+### Fixed & Added
+- **Canonical `repo_alias`, Cycle-Free Parent Inference & Role Extraction (`poweruser/_subagent_metadata.py`, `poweruser/subagent_stats.py`, `poweruser/subagent_hook.py`, `spec/architecture/system_graph.json`, `tests/test_subagent_stats.py` — PR #14):**
+  - Resolved worktree and repo paths via `git rev-parse --git-common-dir` + `.agents/rule0.json` `repo_name`, normalized `*_worktrees`/`*_wt_*`/`*_mirror` suffixes, and rejected bare filenames, generic subdirectory names, and deleted ephemeral worktree names (`swarm-*-<hex>`, `subagent-*-<hex>`).
+  - Restricted `sender=<uuid>` parent inference to pre-turn-1 messages (excluding `USER_EXPLICIT` / `USER_INPUT` root sessions) and added `repair_parent_cycles_in_db()` to break self-loops, 2-cycles, and reverse-chronological parent links.
+  - Indexed parent `invoke_subagent` (`Role`, `TypeName`, `workspaceUris`) and `swarm(action="add")` (`name`, `model_display_name`, `workspace`) results + opening swarm board assignments to populate `role`, `subagent_type`, and `requested_model_label`.
+  - Updated `subagent_hook.py` to accept both Antigravity camelCase (`transcriptPath`, `conversationId`, `rootConversationId`, `modelName`) and snake_case hook payloads, skip explicit root sessions, and resolve canonical `repo_alias` from `cwd`.
+  - Added `poweruser subagent-sync --repair-metadata [--prune-roots]` to repair historical `live_hook` / `live_sync` rows in-place without modifying benchmark rows.
+- **Programmatic Queue Telemetry Suppression (`poweruser/_queue_spec_first.py`, `tests/test_queue_spec_first_funnel.py` — PR #14):**
+  - Exported `RULE0_DISABLE_TELEMETRY=1` in `_invoke_spec_context_cli()` so automated `queue create --files` target checks do not pollute `rule0_spec_gaps.jsonl`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.1` → `0.2.2`):** Zero breaking CLI, SQLite schema, or config changes.
+- **Cleaning existing telemetry DBs:** Run `poweruser subagent-sync --repair-metadata` (add `--prune-roots` to remove any previously-ingested root coordinator rows) to backfill canonical `repo_alias`, `role`, `subagent_type`, and break legacy parent cycles in-place.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.1" "rule0-sdid==0.11.1" "rule0-poweruser==0.2.2"`.
+
 ## 0.2.1 (2026-12-26)
 
 Drop-in patch release fixing `upsert_session()` matching-SHA `eval_overlay` preservation and `no_sdid` `.agents/rule0.json` holdout merging (`#6`), migrating the Level-3 Antigravity `start-sdlc-session` skill from `rule0` (`rwalsh849/rule0#287`), publishing the anonymized 64-run SDID causal ablation report, and adding quality-first routing guidance.
