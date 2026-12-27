@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.3 (2026-12-26)
+
+Drop-in patch release adding `--github-event-path` / `--event-path` and `--pr-body-file` to `poweruser queue sync-pr-issues` so GitHub Actions issue-lifecycle workflows never hit Linux `MAX_ARG_STRLEN` (`E2BIG`) on large (> 128 KiB) PR bodies (PR #16, closes #13; paired with `rule0 v2.3.2`).
+
+### Fixed & Added
+- **File- & Event-Based PR Metadata Loading in `sync-pr-issues` (`poweruser/_queue_lifecycle.py`, `poweruser/queue.py`, `spec/capabilities/CAP-002.md`, `tests/test_queue.py` — PR #16, closes #13):**
+  - Added `--github-event-path` / `--event-path` and `--pr-body-file` flags to `poweruser queue sync-pr-issues` (plus implicit `GITHUB_EVENT_PATH` fallback when `--pr-body`, `--pr-body-file`, and `PR_BODY` are unset) so PR bodies exceeding Linux's 128 KiB `execve()` per-string limit are read directly from disk.
+  - Hardened file loading fail-closed via atomic `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat` regular-file checks, ancestor-symlink rejection, UTF-8 decoding validation, mutually exclusive `--pr-body`/`--pr-body-file` enforcement, and strict `pull_request.title`/`pull_request.body` JSON validation.
+  - Preserved backward compatibility for `--pr-title`/`--pr-body` and `PR_TITLE`/`PR_BODY` while ensuring explicit CLI flags override ambient environment variables.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.2` → `0.2.3`):** Zero breaking CLI, SQLite schema, or config changes.
+- **Updating `rule0-issue-lifecycle.yml`:** Pair with `rule0==2.3.2` (which drops `PR_BODY`/`PR_TITLE` from `env:` and invokes `sync-pr-issues --github-event-path "$GITHUB_EVENT_PATH"` with default `poweruser_ref: "v0.2.3"`).
+- **Recommended companion trio:** `pip install -U "rule0==2.3.2" "rule0-sdid==0.11.1" "rule0-poweruser==0.2.3"`.
+
 ## 0.2.2 (2026-12-26)
 
 Drop-in patch release fixing subagent SQLite telemetry metadata hygiene (canonical `repo_alias`, cycle-free parent inference, `role`/`subagent_type` extraction, Antigravity camelCase `Stop` hook support, and `--repair-metadata` backfill) and suppressing spec-gap telemetry on automated `queue create` validation calls (PR #14).
