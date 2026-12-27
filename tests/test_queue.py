@@ -2385,6 +2385,70 @@ class TestSyncPrIssuesClosingKeywordSymmetry(unittest.TestCase):
             [],
         )
 
+    def test_closing_keyword_parser_rejects_newlines_compounds_and_stripped_markup_adjacency(self) -> None:
+        from poweruser._queue_lifecycle import (
+            extract_closing_issue_numbers,
+            extract_pr_closing_issues,
+        )
+
+        # Valid colon/space variants and same-line stripped spans before/after valid closing refs
+        self.assertEqual(
+            extract_closing_issue_numbers(
+                "Closes:#10\n"
+                "Closes: #11\n"
+                "Closes #12 (touches `foo.py`)\n"
+                "Fixes acme/demo#13\n"
+                "Resolves https://github.com/acme/demo/issues/14\n"
+                "See `bar.py`, Fixes #15\n",
+                github_repo="acme/demo",
+            ),
+            [10, 11, 12, 13, 14, 15],
+        )
+
+        # Newline separation MUST NOT match in body OR squash-merge commit messages
+        for text in (
+            "Summary of the fix\n\n#99 is unrelated",
+            "Summary of the fix\n#99 is unrelated",
+            "feat: quick fix\n\n#99 is related",
+            "feat: quick fix (#50)\n\n#99 is related",
+        ):
+            self.assertEqual(extract_closing_issue_numbers(text, github_repo="acme/demo"), [], text)
+            self.assertEqual(extract_pr_closing_issues("", text, github_repo="acme/demo"), [], text)
+
+        # Compound words with hyphen/underscore MUST NOT match as closing keywords
+        for text in (
+            "hot-fix #10",
+            "bug-fix: #10",
+            "auto-close #10",
+            "auto_close #10",
+            "pre-resolve #10",
+            "Fixes#10",
+        ):
+            self.assertEqual(extract_closing_issue_numbers(text, github_repo="acme/demo"), [], text)
+            self.assertEqual(extract_pr_closing_issues(text, "", github_repo="acme/demo"), [], text)
+
+        # Stripped inline code, non-issue markdown links, foreign issue links, HTML comments,
+        # and inline receipt markers MUST NOT fabricate false closing-keyword adjacency
+        for text in (
+            "Fixes `foo` #10",
+            "Fixes [PR #5](https://github.com/acme/demo/pull/5) #10",
+            "Fixes [other#5](https://github.com/other/repo/issues/5) #10",
+            "Fixes <!-- note --> #10",
+            "Closes <!-- rule0-review-receipt:begin -->x<!-- rule0-review-receipt:end --> #20",
+        ):
+            self.assertEqual(extract_closing_issue_numbers(text, github_repo="acme/demo"), [], text)
+            self.assertEqual(extract_pr_closing_issues("", text, github_repo="acme/demo"), [], text)
+
+        # Valid closing ref on the SAME line outside a single-line receipt marker still matches
+        self.assertEqual(
+            extract_pr_closing_issues(
+                "",
+                "Closes #30 <!-- rule0-review-receipt:begin -->Closes #99<!-- rule0-review-receipt:end --> Fixes #31",
+                github_repo="acme/demo",
+            ),
+            [30, 31],
+        )
+
     def test_sync_and_cleanup_symmetric_for_closes_plus_blocked_refs(self) -> None:
         from poweruser._queue_lifecycle import cleanup_push_issue_labels, sync_pr_issue_lifecycle
 
