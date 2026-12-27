@@ -53,7 +53,9 @@ _FOREIGN_GH_ISSUE_MD_LINK_RE = re.compile(
 )
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
-_CLOSING_KEYWORD_PREFIX = r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*"
+_CLOSING_KEYWORD_PREFIX = (
+    r"(?<![A-Za-z0-9_-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:[ \t]*:[ \t]*|[ \t]+)"
+)
 _ISSUE_TARGET_NUMERIC_PATTERN = (
     r"(?:"
     r"\[[^\]\r\n]*\]\(https?://github\.com/(?P<md_url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(?P<md_url_num>\d+)(?:[/?#][^)\r\n]*)?\)"
@@ -349,20 +351,24 @@ def _strip_review_receipt_sections(text: str) -> str:
                 inner_fence_len = 0
                 continue
 
-            begin_idx = line.find(_RECEIPT_BEGIN_MARKER)
-            if begin_idx != -1:
-                prefix = line[:begin_idx]
-                after_begin = line[begin_idx + len(_RECEIPT_BEGIN_MARKER) :]
-                end_idx = after_begin.find(_RECEIPT_END_MARKER)
-                if end_idx != -1:
-                    suffix = after_begin[end_idx + len(_RECEIPT_END_MARKER) :]
-                    combined = prefix + suffix
-                    if combined:
-                        out_lines.append(combined)
-                else:
+            if _RECEIPT_BEGIN_MARKER in line:
+                rem = line
+                while True:
+                    begin_idx = rem.find(_RECEIPT_BEGIN_MARKER)
+                    if begin_idx == -1:
+                        if rem:
+                            out_lines.append(rem)
+                        break
+                    prefix = rem[:begin_idx]
                     if prefix:
                         out_lines.append(prefix)
+                    after_begin = rem[begin_idx + len(_RECEIPT_BEGIN_MARKER) :]
+                    end_idx = after_begin.find(_RECEIPT_END_MARKER)
+                    if end_idx != -1:
+                        rem = after_begin[end_idx + len(_RECEIPT_END_MARKER) :]
+                        continue
                     in_receipt = "marker"
+                    break
                 continue
 
             details_depth = max(
@@ -427,14 +433,14 @@ def _strip_review_receipt_sections(text: str) -> str:
 def _strip_code_and_noise_markup(text: str, *, github_repo: str = "") -> str:
     without_receipts = _strip_review_receipt_sections(text)
     without_fences = _strip_fenced_blocks_linewise(without_receipts)
-    without_comments = _HTML_COMMENT_RE.sub("", without_fences)
-    without_inline = _INLINE_CODE_RE.sub("", without_comments)
-    without_non_issue_links = _NON_ISSUE_GH_MD_LINK_RE.sub("", without_inline)
+    without_comments = _HTML_COMMENT_RE.sub("\n", without_fences)
+    without_inline = _INLINE_CODE_RE.sub("\n", without_comments)
+    without_non_issue_links = _NON_ISSUE_GH_MD_LINK_RE.sub("\n", without_inline)
     clean_repo = str(github_repo or "").strip().lower()
     if clean_repo:
         def _drop_foreign_issue_link(match: re.Match[str]) -> str:
             ref_repo = (match.group("repo") or "").strip().lower()
-            return "" if ref_repo != clean_repo else match.group(0)
+            return "\n" if ref_repo != clean_repo else match.group(0)
 
         return _FOREIGN_GH_ISSUE_MD_LINK_RE.sub(_drop_foreign_issue_link, without_non_issue_links)
     return without_non_issue_links
@@ -495,6 +501,23 @@ def extract_closing_issue_numbers(
     """Parse strictly closing-keyword issue references (`Closes|Fixes|Resolves #<N>`), ignoring `Refs`/`Part of`."""
     cleaned = _strip_code_and_noise_markup(text, github_repo=github_repo)
     return _extract_numeric_matches(cleaned, _CLOSING_ISSUE_RE, github_repo=github_repo)
+
+
+def extract_pr_closing_issues(
+    pr_title: str,
+    pr_body: str,
+    *,
+    github_repo: str = "",
+) -> List[int]:
+    """Parse strictly closing-keyword `#<N>` issue numbers from PR title and body (ignoring non-closing refs)."""
+    ordered: List[int] = []
+    seen: Set[int] = set()
+    for segment in (str(pr_title or ""), str(pr_body or "")):
+        for num in extract_closing_issue_numbers(segment, github_repo=github_repo):
+            if num not in seen:
+                seen.add(num)
+                ordered.append(num)
+    return ordered
 
 
 def _require_github_token_if_backend(tracker: IssueTrackerBackend) -> None:
@@ -684,8 +707,11 @@ def sync_pr_issue_lifecycle(
 ) -> Dict[str, Any]:
     """Fail-closed PR issue lifecycle gate and idempotent `pr-open:*` label synchronizer.
 
-    1. Parses `#<N>` issue references from ``pr_title`` and ``pr_body``.
-    2. Fails closed BEFORE mutating any issue if any referenced open issue carries
+    1. Parses strictly closing-keyword (`Closes|Fixes|Resolves #<N>`) issue references from
+       ``pr_title`` and ``pr_body``, leaving non-closing informational references (such as
+       ``Refs #<N>`` or ``Part of #<N>``) untouched so ``sync-pr-issues`` stays strictly
+       symmetric with ``cleanup-merged-issues``.
+    2. Fails closed BEFORE mutating any issue if any closing-keyword open issue carries
        ``blocked`` or ``needs-decision``.
     3. Idempotently applies ``pr_open_label`` (preserving ``pr-open:cloud`` or applying
        ``remote_pr_open_label`` on remote lanes, never leaving duplicate ``pr-open:*`` labels)
@@ -699,7 +725,7 @@ def sync_pr_issue_lifecycle(
     if not clean_remote_label.startswith("pr-open:") or len(clean_remote_label) <= len("pr-open:"):
         raise WorkQueueError(f"Invalid --remote-pr-open-label {remote_pr_open_label!r}; expected 'pr-open:<lane>'.")
 
-    issue_nums = extract_pr_referenced_issues(pr_title, pr_body, github_repo=github_repo)
+    issue_nums = extract_pr_closing_issues(pr_title, pr_body, github_repo=github_repo)
     if not issue_nums:
         return {
             "checked": [],

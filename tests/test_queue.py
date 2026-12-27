@@ -2095,7 +2095,7 @@ class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
             + ("- `tests/test_big.py::test_node` (Refs #999)\n" * 4200)
             + "<!-- rule0-review-receipt:end -->\n"
         )
-        large_body = f"## Summary\n\n{large_receipt}\nFixes #42 cleanly.\n"
+        large_body = f"## Summary\n\n{large_receipt}\nFixes #42 cleanly.\nRefs #43.\n"
         self.assertGreater(len(large_body.encode("utf-8")), 150 * 1024)
 
         with tempfile.TemporaryDirectory() as td:
@@ -2113,7 +2113,7 @@ class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
             )
             event_path = root / "event.json"
             event_path.write_text(
-                json.dumps({"pull_request": {"title": "feat: large PR #41", "body": large_body}}),
+                json.dumps({"pull_request": {"title": "feat: large PR (Closes #41)", "body": large_body}}),
                 encoding="utf-8",
             )
             body_file = root / "pr_body.md"
@@ -2121,13 +2121,13 @@ class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
 
             # Direct helpers
             ev_title, ev_body = load_pr_metadata_from_event_file(str(event_path))
-            self.assertEqual(ev_title, "feat: large PR #41")
+            self.assertEqual(ev_title, "feat: large PR (Closes #41)")
             self.assertEqual(ev_body, large_body)
             self.assertEqual(load_pr_body_file(str(body_file)), large_body)
 
             # Implicit GITHUB_EVENT_PATH fallback when --pr-body, --pr-body-file, and PR_BODY are unset
             res_t, res_b = resolve_sync_pr_inputs(environ={"GITHUB_EVENT_PATH": str(event_path)})
-            self.assertEqual(res_t, "feat: large PR #41")
+            self.assertEqual(res_t, "feat: large PR (Closes #41)")
             self.assertEqual(res_b, large_body)
 
             # Explicit --github-event-path overrides ambient PR_TITLE / PR_BODY env vars
@@ -2135,7 +2135,7 @@ class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
                 github_event_path=str(event_path),
                 environ={"PR_TITLE": "stale ambient title", "PR_BODY": "stale ambient body"},
             )
-            self.assertEqual(exp_t, "feat: large PR #41")
+            self.assertEqual(exp_t, "feat: large PR (Closes #41)")
             self.assertEqual(exp_b, large_body)
 
             # Explicit --pr-title / --pr-body-file override explicit --github-event-path
@@ -2167,7 +2167,7 @@ class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
             self.assertEqual(load_pr_metadata_from_event_file(str(null_event)), ("Fixes #1", ""))
 
             # CLI end-to-end with --github-event-path, --event-path alias, and --pr-body-file
-            # Title references #41 and >150 KiB body uniquely references #42 so neither can be silently dropped.
+            # Title closes #41 and >150 KiB body uniquely closes #42 (while non-closing Refs #43 is ignored).
             class _FakeTracker:
                 backend_name = "memory"
 
@@ -2175,6 +2175,7 @@ class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
                     self.issues = {
                         "41": {"number": 41, "state": "open", "labels": [{"name": "in-progress:local"}]},
                         "42": {"number": 42, "state": "open", "labels": [{"name": "in-progress:local"}]},
+                        "43": {"number": 43, "state": "open", "labels": [{"name": "blocked"}]},
                     }
                     self.updates: list[tuple[str, list[str]]] = []
 
@@ -2191,7 +2192,7 @@ class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
             for flag_args, expected_checked in (
                 (["--github-event-path", str(event_path)], [41, 42]),
                 (["--event-path", str(event_path)], [41, 42]),
-                (["--pr-title", "feat: large PR #41", "--pr-body-file", str(body_file)], [41, 42]),
+                (["--pr-title", "feat: large PR (Closes #41)", "--pr-body-file", str(body_file)], [41, 42]),
             ):
                 tr = _FakeTracker()
                 with (
@@ -2207,6 +2208,7 @@ class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
                 self.assertEqual(len(out["updated"]), 2)
                 self.assertEqual([u["applied"] for u in out["updated"]], ["pr-open:local", "pr-open:local"])
                 self.assertEqual(tr.updates, [("41", ["pr-open:local"]), ("42", ["pr-open:local"])])
+                self.assertEqual({lb["name"] for lb in tr.issues["43"]["labels"]}, {"blocked"})
 
             # CLI fail-closed exit code 1 on missing event path and conflicting flags
             tr_fail = _FakeTracker()
@@ -2320,6 +2322,310 @@ class TestSyncPrIssuesEventPathAndBodyFile(unittest.TestCase):
                 os.mkfifo(fifo_path)
                 with self.assertRaises(WorkQueueError):
                     resolve_sync_pr_inputs(github_event_path=str(fifo_path), environ={})
+
+
+class TestSyncPrIssuesClosingKeywordSymmetry(unittest.TestCase):
+    def _make_memory_tracker(self, issues: dict[str, dict[str, object]]):
+        class _MemoryTracker:
+            backend_name = "memory"
+
+            def __init__(self, initial: dict[str, dict[str, object]]) -> None:
+                self.issues = {k: dict(v) for k, v in initial.items()}
+                self.fetched: list[str] = []
+                self.updates: list[tuple[str, list[str]]] = []
+
+            def get_issue(self, issue_id: str) -> dict[str, object]:
+                self.fetched.append(str(issue_id))
+                if str(issue_id) not in self.issues:
+                    raise WorkQueueError(f"Issue #{issue_id} not found (HTTP 404)")
+                return self.issues[str(issue_id)]
+
+            def update_issue(self, issue_id: str, *, labels=None, state=None) -> dict[str, object]:
+                lbls = list(labels or [])
+                self.updates.append((str(issue_id), lbls))
+                self.issues[str(issue_id)]["labels"] = [{"name": lb} for lb in lbls]
+                if state is not None:
+                    self.issues[str(issue_id)]["state"] = state
+                return self.issues[str(issue_id)]
+
+        return _MemoryTracker(issues)
+
+    def test_extract_pr_closing_issues_ignores_non_closing_refs_and_title_boundary(self) -> None:
+        from poweruser._queue_lifecycle import extract_pr_closing_issues
+
+        pr_body = (
+            "Closes #10\n"
+            "Fixes: #11\n"
+            "Resolves acme/demo#12\n"
+            "Closes https://github.com/acme/demo/issues/13\n"
+            "Fixes [#14](https://github.com/acme/demo/issues/14)\n"
+            "Refs #20, #21\n"
+            "Part of #22\n"
+            "Related to #23\n"
+            "See #24\n"
+            "Closes other/repo#77\n"
+            "<!-- Closes #55 -->\n"
+            "`Closes #56`\n"
+            "```\nCloses #57\n```\n"
+            "<!-- rule0-review-receipt:begin -->\n"
+            "Closes #58\n"
+            "<!-- rule0-review-receipt:end -->\n"
+        )
+        self.assertEqual(
+            extract_pr_closing_issues(
+                "feat: quick fix (#9) and Resolves #10",
+                pr_body,
+                github_repo="acme/demo",
+            ),
+            [10, 11, 12, 13, 14],
+        )
+        # Title ending in a closing verb must not fuse across the newline with a leading bare #N in body
+        self.assertEqual(
+            extract_pr_closing_issues("feat: quick fix", "#99 is related", github_repo="acme/demo"),
+            [],
+        )
+
+    def test_closing_keyword_parser_rejects_newlines_compounds_and_stripped_markup_adjacency(self) -> None:
+        from poweruser._queue_lifecycle import (
+            extract_closing_issue_numbers,
+            extract_pr_closing_issues,
+        )
+
+        # Valid colon/space variants and same-line stripped spans before/after valid closing refs
+        self.assertEqual(
+            extract_closing_issue_numbers(
+                "Closes:#10\n"
+                "Closes: #11\n"
+                "Closes #12 (touches `foo.py`)\n"
+                "Fixes acme/demo#13\n"
+                "Resolves https://github.com/acme/demo/issues/14\n"
+                "See `bar.py`, Fixes #15\n",
+                github_repo="acme/demo",
+            ),
+            [10, 11, 12, 13, 14, 15],
+        )
+
+        # Newline separation MUST NOT match in body OR squash-merge commit messages
+        for text in (
+            "Summary of the fix\n\n#99 is unrelated",
+            "Summary of the fix\n#99 is unrelated",
+            "feat: quick fix\n\n#99 is related",
+            "feat: quick fix (#50)\n\n#99 is related",
+        ):
+            self.assertEqual(extract_closing_issue_numbers(text, github_repo="acme/demo"), [], text)
+            self.assertEqual(extract_pr_closing_issues("", text, github_repo="acme/demo"), [], text)
+
+        # Compound words with hyphen/underscore MUST NOT match as closing keywords
+        for text in (
+            "hot-fix #10",
+            "bug-fix: #10",
+            "auto-close #10",
+            "auto_close #10",
+            "pre-resolve #10",
+            "Fixes#10",
+        ):
+            self.assertEqual(extract_closing_issue_numbers(text, github_repo="acme/demo"), [], text)
+            self.assertEqual(extract_pr_closing_issues(text, "", github_repo="acme/demo"), [], text)
+
+        # Stripped inline code, non-issue markdown links, foreign issue links, HTML comments,
+        # and inline receipt markers MUST NOT fabricate false closing-keyword adjacency
+        for text in (
+            "Fixes `foo` #10",
+            "Fixes [PR #5](https://github.com/acme/demo/pull/5) #10",
+            "Fixes [other#5](https://github.com/other/repo/issues/5) #10",
+            "Fixes <!-- note --> #10",
+            "Closes <!-- rule0-review-receipt:begin -->x<!-- rule0-review-receipt:end --> #20",
+        ):
+            self.assertEqual(extract_closing_issue_numbers(text, github_repo="acme/demo"), [], text)
+            self.assertEqual(extract_pr_closing_issues("", text, github_repo="acme/demo"), [], text)
+
+        # Valid closing ref on the SAME line outside a single-line receipt marker still matches
+        self.assertEqual(
+            extract_pr_closing_issues(
+                "",
+                "Closes #30 <!-- rule0-review-receipt:begin -->Closes #99<!-- rule0-review-receipt:end --> Fixes #31",
+                github_repo="acme/demo",
+            ),
+            [30, 31],
+        )
+
+    def test_sync_and_cleanup_symmetric_for_closes_plus_blocked_refs(self) -> None:
+        from poweruser._queue_lifecycle import cleanup_push_issue_labels, sync_pr_issue_lifecycle
+
+        tracker = self._make_memory_tracker(
+            {
+                "10": {
+                    "number": 10,
+                    "state": "open",
+                    "labels": [
+                        {"name": "in-progress:local"},
+                        {"name": "needs-design-and-approval"},
+                        {"name": "area:core"},
+                    ],
+                },
+                "20": {"number": 20, "state": "open", "labels": [{"name": "blocked"}, {"name": "area:deploy"}]},
+                "21": {"number": 21, "state": "open", "labels": [{"name": "needs-decision"}]},
+                "22": {"number": 22, "state": "open", "labels": [{"name": "greenlit:cloud"}]},
+            }
+        )
+        pr_title = "fix(queue): tighten lifecycle handling"
+        pr_body = "Closes #10\nRefs #20, #21\nPart of #22\n"
+
+        sync_res = sync_pr_issue_lifecycle(
+            tracker,
+            pr_title=pr_title,
+            pr_body=pr_body,
+            github_repo="acme/demo",
+        )
+        self.assertEqual(sync_res["checked"], [10])
+        self.assertEqual([u["issue"] for u in sync_res["updated"]], [10])
+        self.assertEqual(tracker.fetched, ["10"])
+        self.assertEqual({lb["name"] for lb in tracker.issues["10"]["labels"]}, {"pr-open:local", "area:core"})
+        self.assertEqual({lb["name"] for lb in tracker.issues["20"]["labels"]}, {"blocked", "area:deploy"})
+        self.assertEqual({lb["name"] for lb in tracker.issues["21"]["labels"]}, {"needs-decision"})
+        self.assertEqual({lb["name"] for lb in tracker.issues["22"]["labels"]}, {"greenlit:cloud"})
+
+        # Simulate squash-merge onto default branch and run cleanup_push_issue_labels
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            env = dict(os.environ)
+            env["GIT_TERMINAL_PROMPT"] = "0"
+            for argv in (
+                ["git", "init", "-b", "main"],
+                ["git", "config", "user.name", "Test"],
+                ["git", "config", "user.email", "test@example.com"],
+            ):
+                subprocess.run(argv, cwd=root, check=True, capture_output=True, text=True, env=env, timeout=15.0)
+            (root / "base.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "base.txt"], cwd=root, check=True, capture_output=True, env=env, timeout=15.0)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True, env=env, timeout=15.0)
+            before_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True, env=env, timeout=15.0
+            ).stdout.strip()
+
+            (root / "fix.txt").write_text("fix\n", encoding="utf-8")
+            subprocess.run(["git", "add", "fix.txt"], cwd=root, check=True, capture_output=True, env=env, timeout=15.0)
+            subprocess.run(
+                ["git", "commit", "-m", f"{pr_title} (#99)\n\n{pr_body}"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                env=env,
+                timeout=15.0,
+            )
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True, env=env, timeout=15.0
+            ).stdout.strip()
+
+            tracker.issues["10"]["state"] = "closed"
+            clean_res = cleanup_push_issue_labels(
+                tracker,
+                repo_dir=root,
+                before_sha=before_sha,
+                head_sha=head_sha,
+                github_repo="acme/demo",
+            )
+            self.assertEqual(clean_res["status"], "ok")
+            self.assertEqual(clean_res["closing_issues"], [10])
+            self.assertEqual([c["issue"] for c in clean_res["cleaned"]], [10])
+            self.assertEqual({lb["name"] for lb in tracker.issues["10"]["labels"]}, {"area:core"})
+            # Zero stranded pr-open:* labels on any open Refs/Part-of issue
+            for ref_id, expected_labels in (
+                ("20", {"blocked", "area:deploy"}),
+                ("21", {"needs-decision"}),
+                ("22", {"greenlit:cloud"}),
+            ):
+                actual_labels = {lb["name"] for lb in tracker.issues[ref_id]["labels"]}
+                self.assertEqual(actual_labels, expected_labels)
+                self.assertFalse(any(lb.startswith("pr-open:") for lb in actual_labels))
+
+    def test_sync_pr_issues_still_fails_closed_when_closing_issue_is_blocked_or_needs_decision(self) -> None:
+        from poweruser._queue_lifecycle import sync_pr_issue_lifecycle
+
+        for blocking_label in ("blocked", "needs-decision"):
+            tracker = self._make_memory_tracker(
+                {
+                    "10": {"number": 10, "state": "open", "labels": [{"name": blocking_label}]},
+                    "11": {"number": 11, "state": "open", "labels": [{"name": "in-progress:local"}]},
+                }
+            )
+            with self.assertRaises(WorkQueueError) as cm:
+                sync_pr_issue_lifecycle(
+                    tracker,
+                    pr_title="fix: attempt blocked close",
+                    pr_body="Closes #11\nFixes #10\n",
+                    github_repo="acme/demo",
+                )
+            self.assertIn("#10", str(cm.exception))
+            self.assertIn(blocking_label, str(cm.exception))
+            # Fail-closed BEFORE mutating sibling closing issue #11
+            self.assertEqual(tracker.updates, [])
+            self.assertEqual({lb["name"] for lb in tracker.issues["11"]["labels"]}, {"in-progress:local"})
+
+    def test_sync_pr_issues_refs_only_pr_touches_zero_issues(self) -> None:
+        from poweruser._queue_lifecycle import sync_pr_issue_lifecycle
+
+        tracker = self._make_memory_tracker(
+            {
+                "20": {"number": 20, "state": "open", "labels": [{"name": "greenlit:cloud"}]},
+                "21": {"number": 21, "state": "open", "labels": [{"name": "blocked"}]},
+                "22": {"number": 22, "state": "open", "labels": [{"name": "needs-decision"}]},
+            }
+        )
+        res = sync_pr_issue_lifecycle(
+            tracker,
+            pr_title="[WIP] Draft handoff for #20",
+            pr_body="Refs #20\nRefs #21\nRelated to #22\n",
+            github_repo="acme/demo",
+        )
+        self.assertEqual(
+            res,
+            {
+                "checked": [],
+                "updated": [],
+                "unchanged": [],
+                "skipped_closed": [],
+                "skipped_non_issue": [],
+                "skipped_not_found": [],
+            },
+        )
+        self.assertEqual(tracker.fetched, [])
+        self.assertEqual(tracker.updates, [])
+        self.assertEqual({lb["name"] for lb in tracker.issues["20"]["labels"]}, {"greenlit:cloud"})
+        self.assertEqual({lb["name"] for lb in tracker.issues["21"]["labels"]}, {"blocked"})
+        self.assertEqual({lb["name"] for lb in tracker.issues["22"]["labels"]}, {"needs-decision"})
+
+        # Also verify via CLI with --pr-body containing only Refs #20
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / ".agents").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "github_repo": "acme/demo",
+                        "queue": {"tracker_backend": "local", "local_queue_relpath": ".agents/local_queue.jsonl"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch("poweruser.queue.resolve_tracker", return_value=tracker):
+                rc, out = _run_queue_cli(
+                    [
+                        "--repo-dir",
+                        str(root),
+                        "sync-pr-issues",
+                        "--pr-title",
+                        "chore: note #20",
+                        "--pr-body",
+                        "Refs #20\nRefs #21",
+                    ]
+                )
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out["checked"], [])
+            self.assertEqual(out["updated"], [])
+            self.assertEqual(tracker.fetched, [])
+            self.assertEqual(tracker.updates, [])
 
 
 if __name__ == "__main__":
