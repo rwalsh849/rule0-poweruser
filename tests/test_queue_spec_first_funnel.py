@@ -987,6 +987,33 @@ class TestGuardSpecFirstPrBackstop(unittest.TestCase):
                 viols_same_ws,
             )
 
+    def test_invoke_spec_context_cli_suppresses_telemetry_env(self) -> None:
+        from poweruser._queue_spec_first import _invoke_spec_context_cli
+        from poweruser.config import load_config
+
+        captured_env: dict[str, str] = {}
+
+        class _FakeProc:
+            returncode = 0
+            stdout = json.dumps({"context_for": {"ok": True, "nodes": [{"id": "core"}]}})
+            stderr = ""
+
+        def _fake_run(cmd, **kwargs):
+            captured_env.update(kwargs.get("env") or {})
+            return _FakeProc()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = load_config(root)
+            with (
+                mock.patch("poweruser._queue_spec_first.resolve_plugin_spec_cli", return_value=("python3", "-m", "sdid.spec")),
+                mock.patch("poweruser._queue_spec_first.subprocess.run", side_effect=_fake_run),
+            ):
+                ctx, errs = _invoke_spec_context_cli(root, ["src/app.py"], cfg=cfg)
+            self.assertEqual(errs, [])
+            self.assertIsNotNone(ctx)
+            self.assertEqual(captured_env.get("RULE0_DISABLE_TELEMETRY"), "1")
+
 
 if __name__ == "__main__":
     unittest.main()

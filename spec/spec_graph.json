@@ -281,7 +281,8 @@
       "module_globs": [
         "poweruser/quota_audit.py",
         "poweruser/subagent_stats.py",
-        "poweruser/subagent_hook.py"
+        "poweruser/subagent_hook.py",
+        "poweruser/_subagent_metadata.py"
       ],
       "name": "Quota Audit & Continuous SQLite Subagent Telemetry/Routing",
       "purpose": "Antigravity quota auditing, SQLite subagent run telemetry, cost/effort routing recommendations, and PostToolUse hook capture.",

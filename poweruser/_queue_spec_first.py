@@ -722,6 +722,7 @@ def _invoke_spec_context_cli(
         cmd.extend(["--context-for", target])
     cmd.append("--json")
     try:
+        spec_env = {**non_interactive_git_env(), "RULE0_DISABLE_TELEMETRY": "1"}
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -729,7 +730,7 @@ def _invoke_spec_context_cli(
             encoding="utf-8",
             errors="replace",
             check=False,
-            env=non_interactive_git_env(),
+            env=spec_env,
             timeout=15.0,
         )
     except (OSError, subprocess.SubprocessError) as exc:
