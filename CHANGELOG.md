@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.7 (2026-12-27)
+
+Drop-in patch release splitting intentional `[SpecPreEditContext]` SDID context surface-and-retry hook injections out of `hook_deny_count` into a dedicated `context_inject_count` column in `subagent_sessions` (PR #26).
+
+### Added & Fixed
+- **Separate `context_inject_count` Telemetry Column (`poweruser/subagent_stats.py`, `spec/capabilities/CAP-004.md`, `tests/test_subagent_stats.py` — PR #26):**
+  - Added `context_inject_count INTEGER NOT NULL DEFAULT 0` to `subagent_sessions` with idempotent `ALTER TABLE` migration in `open_db()` for existing SQLite databases.
+  - Classified `[SpecPreEditContext] Loaded SDID context ...` and deduplicated `[SpecPreEditContext] Context for node...` `PreToolUse` hook events into `context_inject_count` while keeping real policy blocks (including `[SpecPreEditContext] Spec validation failed ...`, `[SpecUnmappedTarget]`, `[Rule 0 ...]`) in `hook_deny_count`.
+  - Exposed `mean_context_injects` in `generate_report()` and wired historical backfill into `repair_db_metadata()` (`poweruser subagent-sync --repair-metadata`).
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.6` → `0.2.7`):** Zero breaking CLI or config changes; existing SQLite databases are migrated automatically on first open. Run `poweruser subagent-sync --repair-metadata --prune-roots` after upgrading to backfill `context_inject_count` on historical rows.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.7" "rule0-sdid==0.13.1" "rule0-poweruser==0.2.7"`.
+
 ## 0.2.6 (2026-12-27)
 
 Drop-in patch release adding strict `.agents/rule0.json` governance wiring over `poweruser/`, explicitly annotating external transcript/hook JSONL and `rule0` plugin-seam boundaries, and fixing `SpecRefConfig` test coercion for `rule0-sdid>=0.12.0` compatibility (PR #24).
