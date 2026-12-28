@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.10 (2026-12-28)
+
+Drop-in patch release adding strictly read-only SQLite WAL reporting (`--hours` / `--since` Python UTC ISO-8601 window filtering) and a structured `--anomalies` digest (Markdown + `--json`) to `poweruser subagent-report` (`#37`, PR #38).
+
+### Added & Fixed
+- **Read-Only Window Digests & `--anomalies` Section in `subagent-report` (`poweruser/subagent_stats.py`, `spec/capabilities/CAP-004.md`, `tests/test_subagent_stats.py` — PR #38, closes #37):**
+  - Switched `generate_report()` to `_open_db_readonly()` (`?mode=ro` with a strict `SQLITE_CANTOPEN` / `SQLITE_READONLY` fallback to `?immutable=1` only when no non-empty `-wal` or `-journal` sidecar is present), avoiding macOS `sqlite3 -readonly` `SQLITE_CANTOPEN (14)` failures on cleanly checkpointed WAL databases while failing closed on live WAL sidecars, corrupt DBs, or missing `subagent_sessions`.
+  - Added `--hours <float>`, `--since <ISO-8601>`, `--anomalies`, and `--top-n <N>` to `poweruser subagent-report`, normalizing UTC ISO-8601 timestamps in Python (`'T'`/`' '`, `'Z'`, explicit offsets, date-only) to avoid SQLite `'T' > ' '` over-counting and emitting window activity by `repo_alias` and `(model_family, effort_tier)` with `>=5m` cache-wipe rates, top friction/BCU/peak-context outliers, `model_switched = 1` sessions, and metadata health counts.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.9` → `0.2.10`):** Zero breaking CLI, SQLite schema, or config changes.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.10" "rule0-sdid==0.13.4" "rule0-poweruser==0.2.10"`.
+
 ## 0.2.9 (2026-12-28)
 
 Drop-in patch release adding the 3-arm SDID causal ablation harness (`prose_design_doc_only`), anonymized 54-run empirical report, and `audit_repo_model_pins()` stale model-pin drift auditor (`#9`, PR #33), and honoring existing canonical `area:*` PR labels in `poweruser queue label-pr` before failing closed (`#32`, PR #34).
