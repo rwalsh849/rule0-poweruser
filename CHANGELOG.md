@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.8 (2026-12-27)
+
+Drop-in patch release adding referenced issue/PR `area:*` label inheritance for `tests/**`-only PRs (`infer_pr_areas`, `poweruser queue label-pr`), integrating `poweruser train` with `rule0`'s fail-closed `HEAD^{tree}` guard pass cache and optional `--auto-select-tests` (`#28`), and adding `--prune` to `poweruser worktree` and `poweruser bootstrap` fetches alongside remote branch hygiene guidance (`#29`) (PR #30).
+
+### Added & Fixed
+- **PR `area:*` Label Fallback & `label-pr` CLI (`poweruser/_queue_lifecycle.py`, `poweruser/queue.py`, `spec/capabilities/CAP-002.md`, `tests/test_pr_area_fallback_train_cache_and_prune.py` — PR #30, closes #28):**
+  - Added `extract_pr_referenced_issue_and_pr_numbers()`, `infer_pr_areas()`, `label_pr()`, `GitHubTracker.list_pr_files()`, and CLI subcommand `poweruser queue label-pr <pr> [--area ...] [--files ...] [--pr-title ...] [--pr-body ...] [--dry-run]`.
+  - When changed file globs return empty (e.g. `tests/**`-only follow-up PRs), inherits canonical `area:*` labels from referenced `#<N>` issues and PRs (`issues/<N>`, `pull/<N>`, `#<N>`), strictly filtering out non-canonical labels and failing closed with `--area` guidance if none match.
+- **Train `HEAD^{tree}` Guard Cache Reuse & `--auto-select-tests` (`poweruser/train.py`, `spec/capabilities/CAP-003.md`, `tests/test_pr_area_fallback_train_cache_and_prune.py` — PR #30, closes #28):**
+  - Updated `poweruser train` to invoke `rule0 guard --check` without hardcoding `--no-cache` by default so clean committed trees reuse `rule0>=2.3.8`'s fail-closed `HEAD^{tree}` pass cache across `train`, `pre-push integrate/train`, and `pre-push main`, while adding an explicit `--no-cache` flag for forced cold sweeps.
+  - Added opt-in `--auto-select-tests` backed by `rule0 select-tests --json` so targeted train sweeps automatically include tests referencing modified non-Python config/infra assets.
+- **Fetch `--prune` Parity & Remote Branch Hygiene Docs (`poweruser/worktree.py`, `poweruser/bootstrap.py`, `standards/WORK_QUEUE_AND_TRAIN.md`, `skills/close-the-worktree/SKILL.md`, `spec/capabilities/CAP-003.md`, `tests/test_pr_area_fallback_train_cache_and_prune.py` — PR #30, closes #29):**
+  - Passed `--prune` (`git fetch origin --prune --quiet`) in both `poweruser/worktree.py` and `poweruser/bootstrap.py` for parity with `poweruser/train.py` while keeping `poweruser worktree` strictly local-only.
+  - Documented `gh repo edit --delete-branch-on-merge` and `git config --global fetch.prune true` in `standards/WORK_QUEUE_AND_TRAIN.md` and `skills/close-the-worktree/SKILL.md`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.7` → `0.2.8`):** Zero breaking CLI, SQLite schema, or config changes. Pairs with `rule0>=2.3.8` for `HEAD^{tree}` pass-cache reuse and `rule0 select-tests`.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.8" "rule0-sdid==0.13.3" "rule0-poweruser==0.2.8"`.
+
 ## 0.2.7 (2026-12-27)
 
 Drop-in patch release splitting intentional `[SpecPreEditContext]` SDID context surface-and-retry hook injections out of `hook_deny_count` into a dedicated `context_inject_count` column in `subagent_sessions` (PR #26).
