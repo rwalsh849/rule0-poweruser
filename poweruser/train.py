@@ -444,6 +444,54 @@ def _parse_pytest_summary(stdout: str, command: Sequence[str], *, status: str) -
     return {"status": status, "command": list(command), "summary_line": summary_line, **counts}
 
 
+def _auto_select_affected_tests(
+    runner: CommandRunner,
+    repo_dir: Path,
+    python_exe: str,
+    cfg: ProjectConfig,
+    *,
+    base_ref: str,
+) -> Tuple[Optional[List[str]], Dict[str, Any]]:
+    """Invoke `rule0 select-tests --json` to resolve Python + non-Python asset affected tests (`#28`).
+
+    Returns `(selected_tests_or_None_for_full_suite, report_dict)`. Fails closed on CLI/JSON errors.
+    """
+    select_cmd: List[str] = [
+        python_exe,
+        "-m",
+        "rule0.cli",
+        "select-tests",
+        "--repo-root",
+        str(repo_dir),
+        "--base-ref",
+        base_ref,
+        "--json",
+    ]
+    if cfg.config_path is not None:
+        select_cmd.extend(["--config", str(cfg.config_path)])
+    res = runner(select_cmd, repo_dir, None)
+    if res.returncode != 0:
+        raise TrainSweepError(
+            _format_cmd_failure(select_cmd, res),
+            details={"stage": "auto_select_tests", "rule0_ok": True},
+        )
+    try:
+        payload = json.loads(res.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise TrainSweepError(
+            f"`rule0 select-tests --json` returned invalid JSON: {exc}",
+            details={"stage": "auto_select_tests", "rule0_ok": True},
+        ) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("selected_test_files"), list):
+        raise TrainSweepError(
+            "`rule0 select-tests --json` payload missing 'selected_test_files' list",
+            details={"stage": "auto_select_tests", "rule0_ok": True},
+        )
+    if payload.get("fallback_full_suite"):
+        return None, payload
+    return [str(p) for p in payload["selected_test_files"]], payload
+
+
 def _run_validation_suite(
     runner: CommandRunner,
     repo_dir: Path,
@@ -454,6 +502,9 @@ def _run_validation_suite(
     skip_full_tests: bool,
     *,
     skip_pending_check: bool = False,
+    no_cache: bool = False,
+    auto_select_tests: bool = False,
+    select_base_ref: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     tcfg = cfg.train
     existing_targets = [t for t in tcfg.compileall_targets if (repo_dir / t).exists()]
@@ -466,7 +517,9 @@ def _run_validation_suite(
         )
 
     rule0_script = _resolve_helper_script(repo_dir, tcfg.guard_script, "guard.py")
-    rule0_cmd = [python_exe, str(rule0_script), "--repo-root", str(repo_dir), "--check", "--no-cache"]
+    rule0_cmd = [python_exe, str(rule0_script), "--repo-root", str(repo_dir), "--check"]
+    if no_cache:
+        rule0_cmd.append("--no-cache")
     if cfg.config_path is not None:
         rule0_cmd.extend(["--config", str(cfg.config_path)])
     rule0_res = runner(rule0_cmd, repo_dir, None)
@@ -497,7 +550,31 @@ def _run_validation_suite(
             details={"stage": "extra_validation", "command": " ".join(cmd_tokens)},
         )
 
-    if skip_full_tests and not tests:
+    eff_tests: List[str] = list(tests)
+    selection_meta: Optional[Dict[str, Any]] = None
+    if auto_select_tests and not eff_tests and not skip_full_tests:
+        eff_sel_base = select_base_ref or _resolve_origin_default_ref(
+            runner, repo_dir, default_branch=cfg.worktree.default_branch
+        )
+        selected, selection_meta = _auto_select_affected_tests(
+            runner,
+            repo_dir,
+            python_exe,
+            cfg,
+            base_ref=eff_sel_base,
+        )
+        if selected is not None:
+            if not selected:
+                return True, {
+                    "status": "skipped",
+                    "reason": "--auto-select-tests (0 affected tests)",
+                    "command": [],
+                    "auto_selected_tests": [],
+                    "selection_reasons": selection_meta.get("selection_reasons") or {},
+                }
+            eff_tests = selected
+
+    if skip_full_tests and not eff_tests:
         return True, {"status": "skipped", "reason": "--skip-full-tests", "command": []}
 
     test_env = {
@@ -507,13 +584,16 @@ def _run_validation_suite(
         **tcfg.pytest_env,
     }
     if tcfg.test_command is not None:
-        test_cmd: List[str] = [*tcfg.test_command, *tests]
+        test_cmd: List[str] = [*tcfg.test_command, *eff_tests]
         test_res = runner(test_cmd, repo_dir, test_env)
-        summary = {
+        summary: Dict[str, Any] = {
             "status": "passed" if test_res.returncode == 0 else "failed",
             "command": test_cmd,
             "output_tail": "\n".join((test_res.stdout or test_res.stderr or "").splitlines()[-5:]),
         }
+        if selection_meta is not None:
+            summary["auto_selected_tests"] = eff_tests
+            summary["selection_reasons"] = selection_meta.get("selection_reasons") or {}
         if test_res.returncode != 0:
             raise TrainSweepError(
                 _format_cmd_failure(test_cmd, test_res),
@@ -525,7 +605,7 @@ def _run_validation_suite(
     if xdist_workers > 0:
         pytest_cmd.extend(["-n", str(xdist_workers)])
     pytest_cmd.extend(tcfg.pytest_extra_args)
-    pytest_cmd.extend(tests)
+    pytest_cmd.extend(eff_tests)
 
     pytest_res = runner(pytest_cmd, repo_dir, test_env)
     summary = _parse_pytest_summary(
@@ -533,6 +613,9 @@ def _run_validation_suite(
         pytest_cmd,
         status="passed" if pytest_res.returncode == 0 else "failed",
     )
+    if selection_meta is not None:
+        summary["auto_selected_tests"] = eff_tests
+        summary["selection_reasons"] = selection_meta.get("selection_reasons") or {}
     if pytest_res.returncode != 0:
         raise TrainSweepError(
             _format_cmd_failure(pytest_cmd, pytest_res),
@@ -710,6 +793,8 @@ def run_sweep(
     fail_on_unacked_accepted_amendment: bool = False,
     base_ref: Optional[str] = None,
     drift_cap_prs: Optional[int] = None,
+    no_cache: bool = False,
+    auto_select_tests: bool = False,
     repo_dir: Optional[Path] = None,
     config: Optional[ProjectConfig] = None,
     python_exe: Optional[str] = None,
@@ -800,6 +885,9 @@ def run_sweep(
             int(eff_xdist),
             skip_full_tests,
             skip_pending_check=run_sdid_gate,
+            no_cache=no_cache,
+            auto_select_tests=auto_select_tests,
+            select_base_ref=base_ref or str(sync_info["default_ref"]),
         )
         if run_sdid_gate:
             promotion_sdid_gate = run_promotion_sdid_gate(
@@ -1423,8 +1511,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--promote-main", action="store_true", help="Explicitly fast-forward <base> onto <default_branch> after passing promotion gates and auto-resolve closing-keyword issues (supports --dry-run)")
     parser.add_argument("--check-api-drift", action="store_true", help="With --check-promotion-gate or --promote-main, also enforce spec.py --check-api-drift against --base-ref (or origin/<default_branch>)")
     parser.add_argument("--fail-on-unacked-accepted-amendment", action="store_true", help="With --check-promotion-gate or --promote-main, fail closed if an already-accepted spec changed without evidence-backed rationale")
-    parser.add_argument("--base-ref", default=None, help="Optional base git ref for --check-promotion-gate / --promote-main / --check-api-drift (default: origin/<default_branch>)")
+    parser.add_argument("--base-ref", default=None, help="Optional base git ref for --check-promotion-gate / --promote-main / --check-api-drift / --auto-select-tests (default: origin/<default_branch>)")
     parser.add_argument("--drift-cap-prs", type=int, default=None)
+    parser.add_argument("--no-cache", action="store_true", help="Force a cold `rule0 guard --check --no-cache` sweep (bypasses HEAD^{tree} pass cache)")
+    parser.add_argument("--auto-select-tests", action="store_true", help="Automatically select affected Python + non-Python asset tests via `rule0 select-tests`")
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--config", default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -1444,8 +1534,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--check-api-drift requires --check-promotion-gate or --promote-main")
     if args.fail_on_unacked_accepted_amendment and not (args.check_promotion_gate or args.promote_main):
         parser.error("--fail-on-unacked-accepted-amendment requires --check-promotion-gate or --promote-main")
-    if args.base_ref and not (args.check_promotion_gate or args.promote_main):
-        parser.error("--base-ref requires --check-promotion-gate or --promote-main")
+    if args.base_ref and not (args.check_promotion_gate or args.promote_main or args.auto_select_tests):
+        parser.error("--base-ref requires --check-promotion-gate, --promote-main, or --auto-select-tests")
     try:
         repo_path = Path(args.repo_dir).resolve()
         cfg = load_config(repo_path, config_path=Path(args.config) if args.config else None)
@@ -1484,6 +1574,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 fail_on_unacked_accepted_amendment=args.fail_on_unacked_accepted_amendment,
                 base_ref=args.base_ref,
                 drift_cap_prs=args.drift_cap_prs,
+                no_cache=args.no_cache,
+                auto_select_tests=args.auto_select_tests,
                 repo_dir=repo_path,
                 config=cfg,
             )

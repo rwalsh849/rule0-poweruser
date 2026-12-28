@@ -66,6 +66,23 @@ _ISSUE_TARGET_NUMERIC_PATTERN = (
 )
 _CLOSING_ISSUE_RE = re.compile(_CLOSING_KEYWORD_PREFIX + _ISSUE_TARGET_NUMERIC_PATTERN, re.IGNORECASE)
 _ANY_ISSUE_REF_RE = re.compile(_ISSUE_TARGET_NUMERIC_PATTERN, re.IGNORECASE)
+_ISSUE_OR_PR_TARGET_PATTERN = (
+    r"(?:"
+    r"\[[^\]\r\n]*\]\(https?://github\.com/(?P<md_url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/(?P<md_url_num>\d+)(?:[/?#][^)\r\n]*)?\)"
+    r"|https?://github\.com/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/(?P<url_num>\d+)\b"
+    r"|(?P<qual_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(?P<qual_num>\d+)\b"
+    r"|(?<![A-Za-z0-9_.-/])#(?P<local_num>\d+)\b"
+    r")"
+)
+_ANY_ISSUE_OR_PR_REF_RE = re.compile(_ISSUE_OR_PR_TARGET_PATTERN, re.IGNORECASE)
+_NON_ISSUE_OR_PR_GH_MD_LINK_RE = re.compile(
+    r"\[[^\]\r\n]*\]\(https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?!(?:issues|pull)/\d+\b)[^)\r\n]*\)",
+    re.IGNORECASE,
+)
+_FOREIGN_GH_ISSUE_OR_PR_MD_LINK_RE = re.compile(
+    r"\[[^\]\r\n]*\]\(https?://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/\d+(?:[/?#][^)\r\n]*)?\)",
+    re.IGNORECASE,
+)
 
 _NON_SKIPPABLE_404_MARKERS: Tuple[str, ...] = (
     "without a token",
@@ -491,6 +508,174 @@ def extract_pr_referenced_issues(
     combined = f"{str(pr_title or '')}\n{str(pr_body or '')}"
     cleaned = _strip_code_and_noise_markup(combined, github_repo=github_repo)
     return _extract_numeric_matches(cleaned, _ANY_ISSUE_REF_RE, github_repo=github_repo)
+
+
+def extract_pr_referenced_issue_and_pr_numbers(
+    pr_title: str,
+    pr_body: str,
+    *,
+    github_repo: str = "",
+) -> List[int]:
+    """Parse referenced `#<N>` issue AND pull request numbers from PR title/body (`issues/<N>`, `pull/<N>`, `#<N>`)."""
+    combined = f"{str(pr_title or '')}\n{str(pr_body or '')}"
+    without_receipts = _strip_review_receipt_sections(combined)
+    without_fences = _strip_fenced_blocks_linewise(without_receipts)
+    without_comments = _HTML_COMMENT_RE.sub("\n", without_fences)
+    without_inline = _INLINE_CODE_RE.sub("\n", without_comments)
+    without_non_refs = _NON_ISSUE_OR_PR_GH_MD_LINK_RE.sub("\n", without_inline)
+    clean_repo = str(github_repo or "").strip().lower()
+    if clean_repo:
+        def _drop_foreign_ref(match: re.Match[str]) -> str:
+            ref_repo = (match.group("repo") or "").strip().lower()
+            return "\n" if ref_repo != clean_repo else match.group(0)
+
+        cleaned = _FOREIGN_GH_ISSUE_OR_PR_MD_LINK_RE.sub(_drop_foreign_ref, without_non_refs)
+    else:
+        cleaned = without_non_refs
+    return _extract_numeric_matches(cleaned, _ANY_ISSUE_OR_PR_REF_RE, github_repo=github_repo)
+
+
+def infer_pr_area_labels(
+    tracker: IssueTrackerBackend,
+    cfg: ProjectConfig,
+    *,
+    files: Sequence[str] = (),
+    pr_title: str = "",
+    pr_body: str = "",
+    areas: Sequence[str] = (),
+    github_repo: str = "",
+    exclude_numbers: Sequence[int] = (),
+    infer_from_paths_fn: Any,
+    normalize_areas_fn: Any,
+) -> Dict[str, Any]:
+    """Infer canonical `area:*` labels for a PR from explicit flags, file globs, or referenced issues/PRs.
+
+    Fails closed with `WorkQueueError` (and actionable `--area` guidance) when neither changed
+    file globs nor referenced issues/PRs yield any canonical `area:*` label.
+    """
+    known_areas = set(cfg.queue.area_labels.keys())
+    if areas:
+        explicit = list(normalize_areas_fn(areas, cfg))
+        if not explicit:
+            raise WorkQueueError(
+                f"Fail-closed: no valid area:* labels provided; pass --area with one of: {sorted(known_areas)}"
+            )
+        return {
+            "areas": explicit,
+            "source": "explicit",
+            "referenced_numbers": [],
+            "inherited_from": [],
+        }
+
+    path_areas = [a for a in infer_from_paths_fn(files, cfg) if not known_areas or a in known_areas]
+    if path_areas:
+        return {
+            "areas": sorted(set(path_areas)),
+            "source": "file_globs",
+            "referenced_numbers": [],
+            "inherited_from": [],
+        }
+
+    excluded = {int(n) for n in exclude_numbers}
+    ref_nums = [
+        n
+        for n in extract_pr_referenced_issue_and_pr_numbers(pr_title, pr_body, github_repo=github_repo)
+        if n not in excluded
+    ]
+    inherited: Set[str] = set()
+    inherited_from: List[int] = []
+    if ref_nums:
+        _require_github_token_if_backend(tracker)
+        for num in ref_nums:
+            try:
+                ref_item = tracker.get_issue(str(num))
+            except WorkQueueError as exc:
+                if _is_skippable_issue_not_found(exc):
+                    continue
+                raise
+            ref_labels = set(extract_issue_label_names(ref_item))
+            canonical_hits = (ref_labels & known_areas) if known_areas else {
+                lbl for lbl in ref_labels if lbl.startswith("area:")
+            }
+            if canonical_hits:
+                inherited.update(canonical_hits)
+                inherited_from.append(num)
+
+    if inherited:
+        return {
+            "areas": sorted(inherited),
+            "source": "referenced_issues",
+            "referenced_numbers": ref_nums,
+            "inherited_from": inherited_from,
+        }
+
+    valid_hint = ", ".join(sorted(known_areas)) if known_areas else "<configured area:* labels>"
+    raise WorkQueueError(
+        "Fail-closed: unable to infer any canonical area:* label from changed file globs "
+        f"({len(files)} file(s)) or referenced issues/PRs ({ref_nums}); "
+        f"pass --area <label> explicitly (valid: {valid_hint})."
+    )
+
+
+def apply_pr_area_labels(
+    tracker: IssueTrackerBackend,
+    cfg: ProjectConfig,
+    *,
+    pr_number: int,
+    files: Optional[Sequence[str]] = None,
+    areas: Sequence[str] = (),
+    pr_title: Optional[str] = None,
+    pr_body: Optional[str] = None,
+    github_repo: str = "",
+    dry_run: bool = False,
+    infer_from_paths_fn: Any,
+    normalize_areas_fn: Any,
+) -> Dict[str, Any]:
+    """Infer and idempotently apply canonical `area:*` labels to PR `#<pr_number>`."""
+    if isinstance(pr_number, bool) or int(pr_number) <= 0:
+        raise WorkQueueError(f"PR number must be a positive integer, got {pr_number!r}")
+    pr_num = int(pr_number)
+    _require_github_token_if_backend(tracker)
+    pr_obj = tracker.get_issue(str(pr_num))
+    existing_labels = list(extract_issue_label_names(pr_obj))
+    eff_title = pr_title if pr_title is not None else str(pr_obj.get("title") or "")
+    eff_body = pr_body if pr_body is not None else str(pr_obj.get("body") or "")
+
+    eff_files: List[str]
+    if files is not None:
+        eff_files = [str(f) for f in files]
+    elif hasattr(tracker, "list_pr_files") and callable(getattr(tracker, "list_pr_files")):
+        eff_files = list(tracker.list_pr_files(pr_num))
+    else:
+        eff_files = []
+
+    inferred = infer_pr_area_labels(
+        tracker,
+        cfg,
+        files=eff_files,
+        pr_title=eff_title,
+        pr_body=eff_body,
+        areas=areas,
+        github_repo=github_repo,
+        exclude_numbers=(pr_num,),
+        infer_from_paths_fn=infer_from_paths_fn,
+        normalize_areas_fn=normalize_areas_fn,
+    )
+    inferred_areas = list(inferred["areas"])
+    merged_labels = sorted(set(existing_labels) | set(inferred_areas))
+    added_labels = sorted(set(inferred_areas) - set(existing_labels))
+    if added_labels and not dry_run:
+        tracker.update_issue(str(pr_num), labels=merged_labels)
+    return {
+        "pr": pr_num,
+        "areas": inferred_areas,
+        "source": inferred["source"],
+        "referenced_numbers": inferred["referenced_numbers"],
+        "inherited_from": inferred["inherited_from"],
+        "added_labels": added_labels,
+        "labels": merged_labels,
+        "dry_run": bool(dry_run),
+    }
 
 
 def extract_closing_issue_numbers(
