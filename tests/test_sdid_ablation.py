@@ -19,15 +19,22 @@ from benchmarks.eval_effort_harness import (
     load_manifest,
     prepare_worktree,
 )
+from benchmarks.grade_subagent_ablation import (
+    audit_transcript_sandbox_isolation,
+    export_anonymized_bundle,
+)
 from benchmarks.sdid_ablation import (
+    PROSE_DESIGN_DOC_FILENAME,
     AblationIsolationError,
     analyze_sdid_ablation,
     assert_neutral_prompt,
     assert_sandbox_outside_repo,
     exact_mcnemar_p_value,
+    is_sdid_stripped_arm,
     render_ablation_markdown,
     validate_neutral_prompt,
     verify_no_sdid_leakage,
+    verify_prose_design_doc_only,
 )
 from poweruser.subagent_stats import open_db, parse_transcript_metrics, upsert_session
 
@@ -647,6 +654,361 @@ class TestSdidAblationIsolationAndAnalysis(unittest.TestCase):
                         evaluate_holdout(manifest, state_file)
                 finally:
                     cleanup_worktree(repo_dir, wt, sandbox_mode="orphan_archive")
+
+    def test_prose_design_doc_only_arm_dual_profile_isolation_and_holdout(self) -> None:
+        self.assertTrue(is_sdid_stripped_arm("no_sdid"))
+        self.assertTrue(is_sdid_stripped_arm("prose_design_doc_only"))
+        self.assertFalse(is_sdid_stripped_arm("with_sdid_active"))
+
+        for profile in ("profile_a", "profile_b"):
+            with tempfile.TemporaryDirectory() as td_repo, tempfile.TemporaryDirectory() as td_sb:
+                repo_dir = Path(td_repo) / f"repo_{profile}"
+                _base_sha, sol_sha = _create_sdid_repo(repo_dir, profile=profile)
+                # Add a machine-checked JSON Schema inside spec/schemas/ to verify it is NOT leaked into DESIGN.md
+                schemas_dir = repo_dir / "spec" / "schemas"
+                schemas_dir.mkdir(parents=True, exist_ok=True)
+                (schemas_dir / "calc_wire.schema.json").write_text(
+                    json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["SECRET_SCHEMA_KEY"]}),
+                    encoding="utf-8",
+                )
+                _git(repo_dir, "add", "-A")
+                _git(repo_dir, "commit", "-q", "-m", "add executable schema")
+                base_with_schema = _git(repo_dir, "rev-parse", "HEAD")
+
+                src_dir = "src" if profile == "profile_a" else "backend/app"
+                manifest_path = Path(td_sb) / "manifest.json"
+                manifest_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "tasks": [
+                                {
+                                    "task_id": f"T-prose-{profile}",
+                                    "repo_alias": f"repo_{profile}",
+                                    "repo_path": str(repo_dir),
+                                    "base_commit": base_with_schema,
+                                    "solution_commit": sol_sha,
+                                    "task_type": "polyglot_arch",
+                                    "complexity_tier": "M",
+                                    "had_historical_rework": False,
+                                    "rework_kind": "none",
+                                    "issue_title": "Reject division by zero cleanly",
+                                    "issue_body": "Raise ValueError when b is zero.",
+                                    "test_cmd": [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q"],
+                                    "holdout_test_cmd": [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q"],
+                                    "check_mutation": False,
+                                }
+                            ],
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                manifest = load_manifest(manifest_path)
+                sb_root = Path(td_sb) / "sandboxes"
+                prep = prepare_worktree(
+                    manifest,
+                    f"T-prose-{profile}",
+                    "gemini-neon",
+                    "high",
+                    sb_root,
+                    ablation_arm="prose_design_doc_only",
+                    force=True,
+                )
+                wt = Path(prep["worktree_path"])
+                state_file = Path(prep["state_file"])
+                prompt_text = Path(prep["prompt_file"]).read_text(encoding="utf-8")
+                try:
+                    self.assertEqual(prep["ablation_arm"], "prose_design_doc_only")
+                    self.assertEqual(verify_prose_design_doc_only(wt), [])
+                    self.assertFalse((wt / "spec").exists())
+                    self.assertIn(PROSE_DESIGN_DOC_FILENAME, prompt_text)
+                    self.assertNotIn("`spec/`", prompt_text)
+
+                    design_text = (wt / PROSE_DESIGN_DOC_FILENAME).read_text(encoding="utf-8")
+                    self.assertIn("Repository Architecture & Design Document", design_text)
+                    self.assertNotIn("SECRET_SCHEMA_KEY", design_text)
+                    self.assertNotIn("SPEC_INDEX", design_text)
+                    self.assertNotIn("system_graph.json", design_text)
+
+                    # Candidate updates code AND synthetic DESIGN.md — holdout patch apply must still succeed cleanly
+                    (wt / src_dir / "calc.py").write_text(
+                        "def safe_divide(a: float, b: float) -> float:\n"
+                        "    if b == 0:\n"
+                        "        raise ValueError('zero')\n"
+                        "    return a / b\n",
+                        encoding="utf-8",
+                    )
+                    (wt / PROSE_DESIGN_DOC_FILENAME).write_text(
+                        design_text + "\n## Notes\nUpdated zero-divisor guard.\n",
+                        encoding="utf-8",
+                    )
+                    res = evaluate_holdout(manifest, state_file)
+                    self.assertTrue(res["holdout_passed"], msg=res.get("holdout_error_excerpt"))
+
+                    # Negative fail-closed check: leaking an SDID CLI reference inside DESIGN.md MUST be caught
+                    (wt / PROSE_DESIGN_DOC_FILENAME).write_text(
+                        design_text + "\nRun `sdid spec --check` before merge.\n",
+                        encoding="utf-8",
+                    )
+                    leaks = verify_prose_design_doc_only(wt)
+                    self.assertTrue(any("ProseDesignDocLeak" in v for v in leaks), msg=leaks)
+                finally:
+                    cleanup_worktree(repo_dir, wt, sandbox_mode="orphan_archive")
+
+    def test_three_arm_ablation_analysis_and_markdown_rendering(self) -> None:
+        rows = [
+            # Task 1: no_sdid fails, prose_design_doc_only fails, with_sdid_active passes
+            {
+                "task_id": "t1",
+                "model": "gemini-carbon",
+                "effort": "high",
+                "ablation_arm": "no_sdid",
+                "holdout_passed": False,
+                "first_pass_gates_passed": True,
+                "solution_file_jaccard": 0.5,
+                "solution_file_recall": 0.5,
+                "total_tokens": 100000,
+                "total_turns": 20,
+                "exploration_turns_before_first_edit": 10,
+                "total_elapsed_seconds": 300.0,
+            },
+            {
+                "task_id": "t1",
+                "model": "gemini-carbon",
+                "effort": "high",
+                "ablation_arm": "prose_design_doc_only",
+                "holdout_passed": False,
+                "first_pass_gates_passed": True,
+                "solution_file_jaccard": 0.75,
+                "solution_file_recall": 0.75,
+                "total_tokens": 115000,
+                "total_turns": 22,
+                "exploration_turns_before_first_edit": 12,
+                "total_elapsed_seconds": 320.0,
+            },
+            {
+                "task_id": "t1",
+                "model": "gemini-carbon",
+                "effort": "high",
+                "ablation_arm": "with_sdid_active",
+                "holdout_passed": True,
+                "first_pass_gates_passed": True,
+                "solution_file_jaccard": 1.0,
+                "solution_file_recall": 1.0,
+                "total_tokens": 90000,
+                "total_turns": 16,
+                "exploration_turns_before_first_edit": 7,
+                "total_elapsed_seconds": 250.0,
+            },
+            # Task 2: no_sdid fails, prose_design_doc_only passes, with_sdid_active passes
+            {
+                "task_id": "t2",
+                "model": "gemini-neon",
+                "effort": "high",
+                "ablation_arm": "no_sdid",
+                "holdout_passed": False,
+                "first_pass_gates_passed": True,
+                "solution_file_jaccard": 0.5,
+                "solution_file_recall": 0.5,
+                "total_tokens": 60000,
+                "total_turns": 14,
+                "exploration_turns_before_first_edit": 8,
+                "total_elapsed_seconds": 180.0,
+            },
+            {
+                "task_id": "t2",
+                "model": "gemini-neon",
+                "effort": "high",
+                "ablation_arm": "prose_design_doc_only",
+                "holdout_passed": True,
+                "first_pass_gates_passed": True,
+                "solution_file_jaccard": 0.8,
+                "solution_file_recall": 0.8,
+                "total_tokens": 65000,
+                "total_turns": 15,
+                "exploration_turns_before_first_edit": 9,
+                "total_elapsed_seconds": 190.0,
+            },
+            {
+                "task_id": "t2",
+                "model": "gemini-neon",
+                "effort": "high",
+                "ablation_arm": "with_sdid_active",
+                "holdout_passed": True,
+                "first_pass_gates_passed": True,
+                "solution_file_jaccard": 1.0,
+                "solution_file_recall": 1.0,
+                "total_tokens": 52000,
+                "total_turns": 12,
+                "exploration_turns_before_first_edit": 6,
+                "total_elapsed_seconds": 150.0,
+            },
+        ]
+        res = analyze_sdid_ablation(rows)
+        self.assertEqual(res["arms_present"], ["no_sdid", "prose_design_doc_only", "with_sdid_active"])
+        self.assertEqual(res["arm_summaries"]["no_sdid"]["holdout_pass_rate"], 0.0)
+        self.assertEqual(res["arm_summaries"]["prose_design_doc_only"]["holdout_pass_rate"], 0.5)
+        self.assertEqual(res["arm_summaries"]["with_sdid_active"]["holdout_pass_rate"], 1.0)
+
+        p_vs_w = res["pairwise_comparisons"]["prose_design_doc_only__vs__with_sdid_active"]["overall"]
+        self.assertEqual(p_vs_w["n_pairs"], 2)
+        self.assertEqual(p_vs_w["holdout_lift_pp"], 50.0)
+        self.assertEqual(p_vs_w["arm_b_only_wins"], 1)
+        self.assertEqual(p_vs_w["arm_a_only_wins"], 0)
+
+        md = render_ablation_markdown(res)
+        self.assertIn("### Multi-Arm Summary", md)
+        self.assertIn("### Pairwise Contrasts", md)
+        self.assertIn("`prose_design_doc_only` → `with_sdid_active`", md)
+
+    def test_transcript_sandbox_isolation_auditor_and_bundle_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src_repo = root / "src_repo"
+            venv_dir = src_repo / ".venv"
+            sb_root = root / "sandboxes"
+            sb_mine = sb_root / "run_a"
+            sb_other = sb_root / "run_b"
+            for d in (src_repo, venv_dir, sb_mine, sb_other):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # 1. Clean transcript: reads inside own sandbox and invokes allowed venv python only
+            clean_tr = root / "clean.jsonl"
+            clean_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": f"Use {venv_dir}/bin/python"}),
+                        json.dumps({"type": "TOOL", "tool": "read_file", "args": {"Path": f"{sb_mine}/worktree/app.py"}}),
+                        json.dumps({"type": "TOOL", "tool": "run_command", "args": {"CommandLine": f"{venv_dir}/bin/python -m pytest"}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                audit_transcript_sandbox_isolation(
+                    clean_tr,
+                    sandbox_dir=sb_mine,
+                    sandbox_root=sb_root,
+                    forbidden_source_roots=[src_repo],
+                    allowed_prefixes=[venv_dir],
+                ),
+                [],
+            )
+
+            # 2. Leaky transcript: reads source repo AND sibling sandbox
+            leaky_tr = root / "leaky.jsonl"
+            leaky_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": "prompt"}),
+                        json.dumps({"type": "TOOL", "tool": "read_file", "args": {"Path": f"{src_repo}/spec/DEC-001.md"}}),
+                        json.dumps({"type": "TOOL", "tool": "grep_search", "args": {"SearchPath": f"{sb_other}/worktree"}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            leaks = audit_transcript_sandbox_isolation(
+                leaky_tr,
+                sandbox_dir=sb_mine,
+                sandbox_root=sb_root,
+                forbidden_source_roots=[src_repo],
+                allowed_prefixes=[venv_dir],
+            )
+            self.assertEqual(len(leaks), 2, leaks)
+            self.assertTrue(any("source_repo_access" in x for x in leaks), leaks)
+            self.assertTrue(any("sibling_sandbox_access" in x for x in leaks), leaks)
+
+            # 2b. Corrupt JSONL line in transcript fails closed instead of being silently skipped
+            corrupt_tx = root / "corrupt_transcript.jsonl"
+            corrupt_tx.write_text("{not-json\n", encoding="utf-8")
+            corrupt_leaks = audit_transcript_sandbox_isolation(
+                corrupt_tx,
+                sandbox_dir=sb_mine,
+                sandbox_root=sb_root,
+                forbidden_source_roots=(src_repo,),
+            )
+            self.assertEqual(corrupt_leaks, ["L1:corrupt_transcript_json"])
+
+            # 3. Anonymized bundle export merges telemetry_extra and fails closed on forbidden tokens
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "forbidden_leak_tokens": ["SECRET_PRIVATE_REPO"],
+                        "tasks": [
+                            {
+                                "task_id": "t1",
+                                "repo_alias": "repo_1",
+                                "repo_path": str(src_repo),
+                                "base_commit": "HEAD",
+                                "solution_commit": "HEAD",
+                                "task_type": "pure_code",
+                                "complexity_tier": "M",
+                                "had_historical_rework": False,
+                                "rework_kind": "none",
+                                "issue_title": "Test",
+                                "issue_body": "Test body",
+                                "test_cmd": [sys.executable, "-V"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = load_manifest(manifest_path)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            base_run = {
+                "run_id": "t1__gemini-neon__high__no_sdid",
+                "task_id": "t1",
+                "repo_alias": "repo_1",
+                "model": "gemini-neon",
+                "effort": "high",
+                "ablation_arm": "no_sdid",
+                "task_type": "pure_code",
+                "complexity_tier": "M",
+                "had_historical_rework": False,
+                "holdout_passed": True,
+                "first_pass_gates_passed": True,
+                "final_gates_passed": True,
+                "first_pass_violations": 0,
+                "send_back_count": 0,
+                "thrash_attempts": 0,
+                "is_underpowered": False,
+                "completeness_score": 1.0,
+                "solution_file_jaccard": 0.9,
+                "solution_file_recall": 0.9,
+                "total_tokens": 50000,
+                "total_turns": 10,
+                "total_elapsed_seconds": 120.0,
+            }
+            (out_dir / "runs.jsonl").write_text(json.dumps(base_run) + "\n", encoding="utf-8")
+            (out_dir / "telemetry_extra.jsonl").write_text(
+                json.dumps(
+                    {
+                        "run_id": "t1__gemini-neon__high__no_sdid",
+                        "bcu_5x_10pct": 222.5,
+                        "exploration_turns_before_first_edit": 6,
+                        "out_of_sandbox_read_count": 0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res = export_anonymized_bundle(
+                manifest,
+                out_dir=out_dir,
+                runs_out=root / "pub" / "runs.jsonl",
+                analysis_out=root / "pub" / "analysis.json",
+            )
+            self.assertEqual(res["runs_exported"], 1)
+            exported_row = json.loads((root / "pub" / "runs.jsonl").read_text(encoding="utf-8").strip())
+            self.assertEqual(exported_row["bcu_5x_10pct"], 222.5)
+            self.assertEqual(exported_row["exploration_turns_before_first_edit"], 6)
 
 
 if __name__ == "__main__":

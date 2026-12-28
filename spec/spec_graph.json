@@ -85,7 +85,8 @@
         "spec/schemas/poweruser_config.schema.json"
       ],
       "source_issues": [
-        "rwalsh849/rule0-poweruser#1"
+        "rwalsh849/rule0-poweruser#1",
+        "rwalsh849/rule0-poweruser#9"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -102,7 +103,8 @@
       "path": "spec/capabilities/CAP-005.md",
       "schemas": [],
       "source_issues": [
-        "rwalsh849/rule0-poweruser#1"
+        "rwalsh849/rule0-poweruser#1",
+        "rwalsh849/rule0-poweruser#9"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -129,7 +131,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 4,
+    "issue_count": 5,
     "issues": {
       "rwalsh849/rule0-poweruser#1": {
         "capabilities": [
@@ -162,6 +164,13 @@
           "CAP-002"
         ],
         "decisions": []
+      },
+      "rwalsh849/rule0-poweruser#9": {
+        "capabilities": [
+          "CAP-004",
+          "CAP-005"
+        ],
+        "decisions": []
       }
     },
     "pr_count": 0,
@@ -170,7 +179,8 @@
       "rwalsh849/rule0-poweruser#1",
       "rwalsh849/rule0-poweruser#28",
       "rwalsh849/rule0-poweruser#29",
-      "rwalsh849/rule0-poweruser#32"
+      "rwalsh849/rule0-poweruser#32",
+      "rwalsh849/rule0-poweruser#9"
     ],
     "source_prs": []
   },
@@ -210,7 +220,9 @@
       "capabilities": [
         "CAP-005"
       ],
-      "depends_on": [],
+      "depends_on": [
+        "subagent_telemetry"
+      ],
       "forbidden_deps": [
         "queue_tracker",
         "train_worktree",
@@ -221,7 +233,7 @@
         "benchmarks/*.py"
       ],
       "name": "Multi-Model Effort Benchmark Harness & Analyzer",
-      "purpose": "Reproducible multi-model / effort-tier benchmark runner and statistical analyzer for agent task difficulty and cost/quality curves.",
+      "purpose": "Reproducible multi-model / effort-tier benchmark runner, subagent transcript grader, and statistical analyzer for agent task difficulty and cost/quality curves.",
       "tier": "domain"
     },
     {
