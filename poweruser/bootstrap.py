@@ -128,7 +128,7 @@ def sync_fresh_worktree_to_origin_main(
     """Sync a clean, freshly created linked worktree onto the resolved `origin/<default_branch>`."""
     eff_main = main_repo if main_repo is not None else resolve_primary_repo_root(wt_dir)
     if fetch:
-        _run_git(wt_dir, ["fetch", "origin", "--quiet"], timeout=12.0)
+        _run_git(wt_dir, ["fetch", "origin", "--prune", "--quiet"], timeout=12.0)
     target_branch, origin_ref = _resolve_default_branch(wt_dir, default_branch)
     sync_primary_main_checkout(eff_main, default_branch=target_branch)
 
@@ -207,7 +207,7 @@ def bootstrap_worktree_session(
     elif is_primary:
         if wcfg.auto_sync_fresh_worktree:
             if fetch:
-                _run_git(wt_dir, ["fetch", "origin", "--quiet"], timeout=10.0)
+                _run_git(wt_dir, ["fetch", "origin", "--prune", "--quiet"], timeout=10.0)
             git_action = sync_primary_main_checkout(wt_dir, default_branch=wcfg.default_branch)
         else:
             git_action = "skipped_opt_in"

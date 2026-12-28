@@ -43,7 +43,8 @@
         "spec/schemas/poweruser_config.schema.json"
       ],
       "source_issues": [
-        "rwalsh849/rule0-poweruser#1"
+        "rwalsh849/rule0-poweruser#1",
+        "rwalsh849/rule0-poweruser#28"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -62,7 +63,9 @@
         "spec/schemas/poweruser_config.schema.json"
       ],
       "source_issues": [
-        "rwalsh849/rule0-poweruser#1"
+        "rwalsh849/rule0-poweruser#1",
+        "rwalsh849/rule0-poweruser#28",
+        "rwalsh849/rule0-poweruser#29"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -127,7 +130,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 2,
+    "issue_count": 4,
     "issues": {
       "rwalsh849/rule0-poweruser#1": {
         "capabilities": [
@@ -142,6 +145,19 @@
           "DEC-001"
         ]
       },
+      "rwalsh849/rule0-poweruser#28": {
+        "capabilities": [
+          "CAP-002",
+          "CAP-003"
+        ],
+        "decisions": []
+      },
+      "rwalsh849/rule0-poweruser#29": {
+        "capabilities": [
+          "CAP-003"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-poweruser#9": {
         "capabilities": [
           "CAP-004",
@@ -154,6 +170,8 @@
     "prs": {},
     "source_issues": [
       "rwalsh849/rule0-poweruser#1",
+      "rwalsh849/rule0-poweruser#28",
+      "rwalsh849/rule0-poweruser#29",
       "rwalsh849/rule0-poweruser#9"
     ],
     "source_prs": []
