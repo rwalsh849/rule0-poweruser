@@ -23,6 +23,7 @@ from poweruser.subagent_hook import (
     install_antigravity_subagent_hook,
 )
 from poweruser.subagent_stats import (
+    SubagentStatsError,
     audit_repo_model_pins,
     generate_report,
     infer_live_task_type,
@@ -36,6 +37,7 @@ from poweruser.subagent_stats import (
     repair_db_metadata,
     resolve_canonical_repo_alias,
     sync_brain_dir,
+    upsert_session,
 )
 
 
@@ -501,8 +503,6 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
                 assert root_rec is not None
                 root_rec["parent_conversation_id"] = sub_cid
                 root_rec["repo_alias"] = "obstacles_3d.py"
-                from poweruser.subagent_stats import upsert_session
-
                 upsert_session(conn, root_rec)
                 conn.execute(
                     "UPDATE subagent_sessions SET role = NULL, subagent_type = NULL, repo_alias = 'sample_monorepo_worktrees' WHERE conversation_id = ?",
@@ -1060,6 +1060,413 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
                 self.assertIn("## Stale Model Pins Detected (`hydrogen` / `helium`)", md)
                 self.assertIn("`gemini-4-hydrogen-high`", md)
                 self.assertIn("`gemini-neon (high)`", md)
+
+    def test_report_window_iso8601_filtering_anomalies_and_readonly_wal_dual_profile(self) -> None:
+        """Issue #37: --hours/--since ISO-8601 UTC filtering, --anomalies ranking, and read-only checkpointed WAL."""
+        import io
+        from contextlib import redirect_stdout
+        from datetime import UTC, datetime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db_dir = root / "ro_wal_dir"
+            db_dir.mkdir(parents=True)
+            db_path = db_dir / "subagent_stats.sqlite"
+
+            def _make_row(
+                cid: str,
+                *,
+                started_at_utc: str | None,
+                repo_alias: str | None,
+                task_type: str | None,
+                model_family: str,
+                effort_tier: str,
+                uncached: int,
+                cache_read: int,
+                output: int,
+                peak_ctx: int,
+                turns: int = 10,
+                gaps_5m: int = 0,
+                wipes_5m: int = 0,
+                failed_cmds: int = 0,
+                tool_errs: int = 0,
+                hook_denies: int = 0,
+                ctx_injects: int = 0,
+                model_switched: int = 0,
+                distinct_models: list[str] | None = None,
+            ) -> dict[str, object]:
+                tot_in = uncached + cache_read
+                bcu = round((uncached + 0.10 * cache_read + 5.0 * output) / 1000.0, 3)
+                return {
+                    "conversation_id": cid,
+                    "parent_conversation_id": "00000000-0000-0000-0000-000000000000",
+                    "source_kind": "live_sync",
+                    "role": f"worker-{cid[:4]}",
+                    "subagent_type": "swarm_worker",
+                    "repo_alias": repo_alias,
+                    "task_type": task_type,
+                    "model_id": f"{model_family}-{effort_tier}",
+                    "model_family": model_family,
+                    "effort_tier": effort_tier,
+                    "started_at_utc": started_at_utc,
+                    "ended_at_utc": started_at_utc,
+                    "wall_seconds": 120.0,
+                    "active_seconds": 60.0,
+                    "attempt1_active_seconds": 60.0,
+                    "max_idle_gap_seconds": 360.0 if gaps_5m else 10.0,
+                    "idle_gaps_ge_3m_count": gaps_5m,
+                    "idle_gaps_ge_5m_count": gaps_5m,
+                    "cold_cache_wipes_after_3m": wipes_5m,
+                    "cold_cache_wipes_after_5m": wipes_5m,
+                    "idle_gap_events_json": "[]",
+                    "llm_turns": turns,
+                    "tool_calls_count": turns * 2,
+                    "tool_breakdown_json": "{}",
+                    "error_events_count": 0,
+                    "input_tokens_uncached": uncached,
+                    "cache_read_tokens": cache_read,
+                    "total_input_tokens": tot_in,
+                    "output_tokens": output,
+                    "thinking_chars": 0,
+                    "cache_hit_rate": round(cache_read / tot_in, 6) if tot_in else 0.0,
+                    "turn1_input_tokens": uncached,
+                    "peak_context_tokens": peak_ctx,
+                    "mean_context_tokens": float(peak_ctx),
+                    "final_context_tokens": peak_ctx,
+                    "attempt1_turns": turns,
+                    "attempt1_input_uncached": uncached,
+                    "attempt1_cache_read": cache_read,
+                    "attempt1_output_tokens": output,
+                    "retry_turns": 0,
+                    "retry_input_uncached": 0,
+                    "retry_cache_read": 0,
+                    "retry_output_tokens": 0,
+                    "bcu_5x_10pct": bcu,
+                    "bcu_8x_10pct": round((uncached + 0.10 * cache_read + 8.0 * output) / 1000.0, 3),
+                    "bcu_5x_25pct": round((uncached + 0.25 * cache_read + 5.0 * output) / 1000.0, 3),
+                    "bcu_5x_50pct": round((uncached + 0.50 * cache_read + 5.0 * output) / 1000.0, 3),
+                    "bcu_5x_nocache": round((tot_in + 5.0 * output) / 1000.0, 3),
+                    "ingested_at_utc": "2026-12-28T08:00:00Z",
+                    "failed_command_count": failed_cmds,
+                    "tool_error_count": tool_errs,
+                    "hook_deny_count": hook_denies,
+                    "context_inject_count": ctx_injects,
+                    "followup_message_count": 0,
+                    "model_switched": model_switched,
+                    "distinct_models_json": json.dumps(distinct_models or [f"{model_family}-{effort_tier}"]),
+                }
+
+            conn = open_db(db_path)
+            try:
+                # 1. Prior-day row with 'T' timestamp (would falsely match naive SQLite `'T' > ' '` comparison!)
+                upsert_session(
+                    conn,
+                    _make_row(
+                        "old00001-0000-0000-0000-000000000001",
+                        started_at_utc="2026-12-27T07:59:59Z",
+                        repo_alias="repo_alpha",
+                        task_type="swarm_impl_worker",
+                        model_family="gemini-neon",
+                        effort_tier="high",
+                        uncached=50000,
+                        cache_read=50000,
+                        output=2000,
+                        peak_ctx=100000,
+                    ),
+                )
+                # 2. Exact boundary row using `+00:00` offset (MUST be included at 2026-12-27T08:00:00Z)
+                upsert_session(
+                    conn,
+                    _make_row(
+                        "win00001-0000-0000-0000-000000000001",
+                        started_at_utc="2026-12-27T08:00:00+00:00",
+                        repo_alias="repo_alpha",
+                        task_type="swarm_impl_worker",
+                        model_family="gemini-neon",
+                        effort_tier="high",
+                        uncached=20000,
+                        cache_read=180000,
+                        output=4000,
+                        peak_ctx=220000,
+                        gaps_5m=4,
+                        wipes_5m=1,
+                        failed_cmds=2,
+                        hook_denies=1,
+                        ctx_injects=3,
+                    ),
+                )
+                # 3. In-window row with non-UTC offset (`-05:00`, equivalent to 2026-12-27T15:00:00Z),
+                #    highest BCU + highest friction + model_switched=1 + missing repo_alias
+                upsert_session(
+                    conn,
+                    _make_row(
+                        "win00002-0000-0000-0000-000000000002",
+                        started_at_utc="2026-12-27T10:00:00-05:00",
+                        repo_alias="",
+                        task_type=None,
+                        model_family="gemini-hydrogen",
+                        effort_tier="medium",
+                        uncached=120000,
+                        cache_read=200000,
+                        output=15000,
+                        peak_ctx=180000,
+                        gaps_5m=2,
+                        wipes_5m=2,
+                        failed_cmds=5,
+                        tool_errs=3,
+                        hook_denies=2,
+                        ctx_injects=4,
+                        model_switched=1,
+                        distinct_models=["gemini-4-hydrogen-medium", "gemini-4-neon-high"],
+                    ),
+                )
+                # 4. In-window row with space-delimited timestamp & highest peak_context_tokens
+                upsert_session(
+                    conn,
+                    _make_row(
+                        "win00003-0000-0000-0000-000000000003",
+                        started_at_utc="2026-12-28 06:30:00",
+                        repo_alias="repo_beta",
+                        task_type="codebase_research",
+                        model_family="gemini-carbon",
+                        effort_tier="low",
+                        uncached=10000,
+                        cache_read=300000,
+                        output=1000,
+                        peak_ctx=350000,
+                        gaps_5m=0,
+                        wipes_5m=0,
+                    ),
+                )
+                # 5. Row with NULL started_at_utc (excluded when window filter active)
+                upsert_session(
+                    conn,
+                    _make_row(
+                        "nul00001-0000-0000-0000-000000000001",
+                        started_at_utc=None,
+                        repo_alias="repo_beta",
+                        task_type="codebase_research",
+                        model_family="gemini-carbon",
+                        effort_tier="low",
+                        uncached=1000,
+                        cache_read=1000,
+                        output=100,
+                        peak_ctx=2000,
+                    ),
+                )
+                conn.commit()
+                # Force clean WAL checkpoint + delete companion files to reproduce macOS sqlite3 -readonly edge case
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            finally:
+                conn.close()
+
+            for suffix in ("-wal", "-shm"):
+                sidecar = db_path.with_name(db_path.name + suffix)
+                if sidecar.exists():
+                    sidecar.unlink()
+
+            # Make DB file and containing directory strictly read-only on POSIX to prove zero writes & ?immutable=1 fallback
+            if os.name != "nt":
+                os.chmod(db_path, 0o444)
+                os.chmod(db_dir, 0o555)
+            try:
+                ref_now = datetime(2026, 12, 28, 8, 0, 0, tzinfo=UTC)
+                rep_h = generate_report(
+                    db_path,
+                    hours=24,
+                    include_anomalies=True,
+                    top_n=2,
+                    now_utc=ref_now,
+                )
+                rep_s = generate_report(
+                    db_path,
+                    since="2026-12-27T08:00:00Z",
+                    include_anomalies=True,
+                    top_n=2,
+                )
+                # Both --hours 24 (from 2026-12-28T08:00:00Z) and --since 2026-12-27T08:00:00Z match the exact 3 rows
+                self.assertEqual(rep_h["totals"]["sessions"], 3)
+                self.assertEqual(rep_s["totals"]["sessions"], 3)
+                self.assertEqual(rep_h["window"]["since_utc"], "2026-12-27T08:00:00Z")
+                self.assertEqual(rep_h["window"]["hours"], 24.0)
+
+                anom = rep_h["anomalies"]
+                # By-repo activity includes wipe rates and missing repo bucket
+                repo_map = {r["repo_alias"]: r for r in anom["by_repo"]}
+                self.assertEqual(set(repo_map.keys()), {"repo_alpha", "repo_beta", "(missing)"})
+                self.assertEqual(repo_map["repo_alpha"]["wipe_rate_5m_pct"], 25.0)
+                self.assertEqual(repo_map["(missing)"]["wipe_rate_5m_pct"], 100.0)
+                self.assertIsNone(repo_map["repo_beta"]["wipe_rate_5m_pct"])
+
+                # By-model-effort >=5m wipe rates
+                me_map = {(r["model_family"], r["effort_tier"]): r for r in anom["by_model_effort"]}
+                self.assertEqual(me_map[("gemini-neon", "high")]["wipe_rate_5m_pct"], 25.0)
+                self.assertEqual(me_map[("gemini-hydrogen", "medium")]["wipe_rate_5m_pct"], 100.0)
+
+                # Friction ranking: win00002 (total 14) > win00001 (total 6); win00003 has 0 friction -> omitted
+                frics = anom["top_friction_sessions"]
+                self.assertEqual([x["conversation_id"] for x in frics], [
+                    "win00002-0000-0000-0000-000000000002",
+                    "win00001-0000-0000-0000-000000000001",
+                ])
+                self.assertEqual(frics[0]["total_friction"], 14)
+
+                # BCU outliers (top_n=2): win00002 > win00001
+                self.assertEqual([x["conversation_id"] for x in anom["top_bcu_outliers"]], [
+                    "win00002-0000-0000-0000-000000000002",
+                    "win00001-0000-0000-0000-000000000001",
+                ])
+
+                # Peak context outliers (top_n=2): win00003 (350k) > win00001 (220k)
+                self.assertEqual([x["conversation_id"] for x in anom["top_peak_context_outliers"]], [
+                    "win00003-0000-0000-0000-000000000003",
+                    "win00001-0000-0000-0000-000000000001",
+                ])
+
+                # Model-switched sessions
+                self.assertEqual(len(anom["model_switched_sessions"]), 1)
+                self.assertEqual(
+                    anom["model_switched_sessions"][0]["distinct_models"],
+                    ["gemini-4-hydrogen-medium", "gemini-4-neon-high"],
+                )
+
+                # Metadata health counts
+                self.assertEqual(anom["metadata_health"]["total_sessions"], 3)
+                self.assertEqual(anom["metadata_health"]["missing_repo_alias"], 1)
+                self.assertEqual(anom["metadata_health"]["missing_task_type"], 1)
+
+                # Markdown + CLI (--since + --anomalies + --json) render cleanly
+                md = render_report_markdown(rep_h)
+                self.assertIn("Window Activity by Repo", md)
+                self.assertIn("Top Error & Friction Sessions", md)
+                self.assertIn("Top BCU (`5x/10%`) Outliers", md)
+                self.assertIn("Top Peak-Context Outliers", md)
+                self.assertIn("Model-Switched Sessions", md)
+                self.assertIn("Metadata Health", md)
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(
+                        [
+                            "subagent-report",
+                            "--db-path",
+                            str(db_path),
+                            "--since",
+                            "2026-12-27T08:00:00+00:00",
+                            "--anomalies",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                parsed_cli = json.loads(buf.getvalue())
+                self.assertEqual(parsed_cli["totals"]["sessions"], 3)
+                self.assertIn("anomalies", parsed_cli)
+
+                # Fail-closed invalid flags, extreme overflow values, and empty window rendering
+                empty_rep = generate_report(
+                    db_path,
+                    since="2026-12-29T00:00:00Z",
+                    include_anomalies=True,
+                )
+                self.assertEqual(empty_rep["totals"]["sessions"], 0)
+                self.assertEqual(empty_rep["anomalies"]["metadata_health"]["total_sessions"], 0)
+                empty_md = render_report_markdown(empty_rep)
+                self.assertIn("- None", empty_md)
+
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(db_path, hours=24, since="2026-12-27T00:00:00Z")
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(db_path, hours=-1)
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(db_path, hours=1e9)
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(db_path, since="not-a-timestamp")
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(db_path, since="9999-12-31T23:59:59-05:00")
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(db_path, top_n=0)
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(root / "missing.sqlite")
+
+                # CLI returns exit code 2 cleanly on invalid/overflow flags, corrupt DB, and missing-table DB
+                self.assertEqual(cli_main(["subagent-report", "--db-path", str(db_path), "--hours", "1e9"]), 2)
+                self.assertEqual(cli_main(["subagent-report", "--db-path", str(db_path), "--hours", "24", "--since", "2026-12-27T00:00:00Z"]), 2)
+
+                corrupt_db = root / "corrupt.sqlite"
+                corrupt_db.write_text("not a sqlite database", encoding="utf-8")
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(corrupt_db)
+                self.assertEqual(cli_main(["subagent-report", "--db-path", str(corrupt_db)]), 2)
+
+                empty_db = root / "empty.sqlite"
+                sqlite3.connect(str(empty_db)).close()
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(empty_db)
+                self.assertEqual(cli_main(["subagent-report", "--db-path", str(empty_db)]), 2)
+
+                # Legacy DB lacking pricing_profiles and migrated quality columns still generates --anomalies read-only
+                legacy_ro = root / "legacy_ro.sqlite"
+                lconn = sqlite3.connect(str(legacy_ro))
+                try:
+                    lconn.execute(
+                        """
+                        CREATE TABLE subagent_sessions (
+                            conversation_id TEXT PRIMARY KEY,
+                            source_kind TEXT NOT NULL,
+                            repo_alias TEXT,
+                            task_type TEXT,
+                            model_family TEXT,
+                            effort_tier TEXT,
+                            started_at_utc TEXT,
+                            llm_turns INTEGER NOT NULL,
+                            input_tokens_uncached INTEGER NOT NULL,
+                            cache_read_tokens INTEGER NOT NULL,
+                            total_input_tokens INTEGER NOT NULL,
+                            output_tokens INTEGER NOT NULL,
+                            cache_hit_rate REAL NOT NULL,
+                            peak_context_tokens INTEGER NOT NULL,
+                            bcu_5x_10pct REAL NOT NULL
+                        )
+                        """
+                    )
+                    lconn.execute(
+                        """
+                        INSERT INTO subagent_sessions VALUES (
+                            'leg00001-0000-0000-0000-000000000001', 'live_sync', 'legacy_repo',
+                            'general_subagent', 'gemini-neon', 'medium', '2026-12-27T12:00:00Z',
+                            5, 10000, 20000, 30000, 500, 0.6667, 25000, 14.5
+                        )
+                        """
+                    )
+                    lconn.commit()
+                finally:
+                    lconn.close()
+                leg_rep = generate_report(legacy_ro, since="2026-12-27T00:00:00Z", include_anomalies=True)
+                self.assertEqual(leg_rep["totals"]["sessions"], 1)
+                self.assertEqual(leg_rep["anomalies"]["by_repo"][0]["repo_alias"], "legacy_repo")
+
+                # Live non-empty -wal sidecar in read-only dir MUST fail closed (never silently use ?immutable=1)
+                if os.name != "nt":
+                    wal_ro_dir = root / "wal_live_ro_dir"
+                    wal_ro_dir.mkdir(parents=True)
+                    wal_db = wal_ro_dir / "active_wal.sqlite"
+                    open_db(wal_db).close()
+                    wal_sidecar = wal_ro_dir / "active_wal.sqlite-wal"
+                    wal_sidecar.write_bytes(b"WAL-UNCOMMITTED-FRAMES")
+                    os.chmod(wal_db, 0o444)
+                    os.chmod(wal_sidecar, 0o444)
+                    os.chmod(wal_ro_dir, 0o555)
+                    try:
+                        with self.assertRaises(SubagentStatsError):
+                            generate_report(wal_db)
+                    finally:
+                        os.chmod(wal_ro_dir, 0o755)
+                        os.chmod(wal_db, 0o644)
+                        os.chmod(wal_sidecar, 0o644)
+            finally:
+                if os.name != "nt":
+                    os.chmod(db_dir, 0o755)
+                    os.chmod(db_path, 0o644)
 
 
 if __name__ == "__main__":
