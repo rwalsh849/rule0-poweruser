@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS subagent_sessions (
     failed_command_count INTEGER NOT NULL DEFAULT 0,
     tool_error_count INTEGER NOT NULL DEFAULT 0,
     hook_deny_count INTEGER NOT NULL DEFAULT 0,
+    context_inject_count INTEGER NOT NULL DEFAULT 0,
     followup_message_count INTEGER NOT NULL DEFAULT 0,
     model_switched INTEGER NOT NULL DEFAULT 0,
     distinct_models_json TEXT NOT NULL DEFAULT '[]'
@@ -172,6 +173,11 @@ _MESSAGE_ENVELOPE_RE = re.compile(r"\[Message\]\s+(?P<header>[^\n]*?)\bcontent=(
 _AGENT_SENDER_RE = re.compile(r"\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![/\w-])")
 _SYSTEM_SENDER_RE = re.compile(r"\bsender=system(?:\s|$)")
 _EVENT_HEADER_PREFIX = r"^(?:(?:Created At|Completed At):[^\n]*\n)*"
+_GENERIC_CONTEXT_INJECT_RE = re.compile(
+    _EVENT_HEADER_PREFIX
+    + r"Encountered error in step execution:\s*tool call denied by pre-tool hook:\s*"
+    + r"\[SpecPreEditContext\]\s+(?:Loaded SDID context\b|Context for node)"
+)
 _GENERIC_HOOK_DENY_RE = re.compile(
     _EVENT_HEADER_PREFIX + r"Encountered error in step execution:\s*tool call denied by pre-tool hook:"
 )
@@ -212,6 +218,7 @@ def open_db(db_path: Path) -> sqlite3.Connection:
         ("failed_command_count", "INTEGER NOT NULL DEFAULT 0"),
         ("tool_error_count", "INTEGER NOT NULL DEFAULT 0"),
         ("hook_deny_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("context_inject_count", "INTEGER NOT NULL DEFAULT 0"),
         ("followup_message_count", "INTEGER NOT NULL DEFAULT 0"),
         ("model_switched", "INTEGER NOT NULL DEFAULT 0"),
         ("distinct_models_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -304,6 +311,7 @@ def parse_transcript_metrics(
     failed_command_count = 0
     tool_error_count = 0
     hook_deny_count = 0
+    context_inject_count = 0
     followup_message_count = 0
     distinct_models: list[str] = []
     seen_models: set[str] = set()
@@ -379,7 +387,9 @@ def parse_transcript_metrics(
         content = str(o.get("content") or "")
         if content:
             if ev_type == "GENERIC":
-                if _GENERIC_HOOK_DENY_RE.match(content):
+                if _GENERIC_CONTEXT_INJECT_RE.match(content):
+                    context_inject_count += 1
+                elif _GENERIC_HOOK_DENY_RE.match(content):
                     hook_deny_count += 1
                 elif _GENERIC_TOOL_ERR_RE.match(content):
                     tool_error_count += 1
@@ -636,6 +646,7 @@ def parse_transcript_metrics(
         "failed_command_count": failed_command_count,
         "tool_error_count": tool_error_count,
         "hook_deny_count": hook_deny_count,
+        "context_inject_count": context_inject_count,
         "followup_message_count": followup_message_count,
         "model_switched": 1 if len(distinct_models) > 1 else 0,
         "distinct_models_json": json.dumps(distinct_models),
@@ -720,6 +731,7 @@ _SESSION_COLUMNS: tuple[str, ...] = (
     "failed_command_count",
     "tool_error_count",
     "hook_deny_count",
+    "context_inject_count",
     "followup_message_count",
     "model_switched",
     "distinct_models_json",
@@ -865,7 +877,8 @@ def repair_db_metadata(
             SELECT conversation_id, parent_conversation_id, role, subagent_type, repo_alias,
                    task_type, model_id, model_family, effort_tier, requested_model_label,
                    active_seconds, attempt1_active_seconds,
-                   failed_command_count, tool_error_count, hook_deny_count, followup_message_count,
+                   failed_command_count, tool_error_count, hook_deny_count, context_inject_count,
+                   followup_message_count,
                    model_switched, distinct_models_json, transcript_path, source_kind
             FROM subagent_sessions
             WHERE source_kind IN ('live_hook', 'live_sync')
@@ -904,6 +917,7 @@ def repair_db_metadata(
             new_failed_cmds = int(row["failed_command_count"] or 0)
             new_tool_errs = int(row["tool_error_count"] or 0)
             new_hook_denies = int(row["hook_deny_count"] or 0)
+            new_context_injects = int(row["context_inject_count"] or 0)
             new_followups = int(row["followup_message_count"] or 0)
             new_model_switched = int(row["model_switched"] or 0)
             new_distinct_models = str(row["distinct_models_json"] or "[]")
@@ -934,6 +948,7 @@ def repair_db_metadata(
                     new_failed_cmds = int(parsed["failed_command_count"])
                     new_tool_errs = int(parsed["tool_error_count"])
                     new_hook_denies = int(parsed["hook_deny_count"])
+                    new_context_injects = int(parsed["context_inject_count"])
                     new_followups = int(parsed["followup_message_count"])
                     new_model_switched = int(parsed["model_switched"])
                     new_distinct_models = str(parsed["distinct_models_json"])
@@ -974,6 +989,7 @@ def repair_db_metadata(
                 or new_failed_cmds != int(row["failed_command_count"] or 0)
                 or new_tool_errs != int(row["tool_error_count"] or 0)
                 or new_hook_denies != int(row["hook_deny_count"] or 0)
+                or new_context_injects != int(row["context_inject_count"] or 0)
                 or new_followups != int(row["followup_message_count"] or 0)
                 or new_model_switched != int(row["model_switched"] or 0)
                 or new_distinct_models != str(row["distinct_models_json"] or "[]")
@@ -995,6 +1011,7 @@ def repair_db_metadata(
                         failed_command_count = ?,
                         tool_error_count = ?,
                         hook_deny_count = ?,
+                        context_inject_count = ?,
                         followup_message_count = ?,
                         model_switched = ?,
                         distinct_models_json = ?
@@ -1014,6 +1031,7 @@ def repair_db_metadata(
                         new_failed_cmds,
                         new_tool_errs,
                         new_hook_denies,
+                        new_context_injects,
                         new_followups,
                         new_model_switched,
                         new_distinct_models,
@@ -1108,6 +1126,7 @@ def generate_report(
                 SUM(idle_gaps_ge_5m_count) AS idle_gaps_5m,
                 ROUND(AVG(failed_command_count), 1) AS mean_failed_cmds,
                 ROUND(AVG(hook_deny_count), 2) AS mean_hook_denies,
+                ROUND(AVG(context_inject_count), 2) AS mean_context_injects,
                 ROUND(AVG(followup_message_count), 1) AS mean_followups
             FROM subagent_sessions
             {where_sql}
