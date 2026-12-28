@@ -31,8 +31,29 @@ from pathlib import Path
 from typing import Any
 
 VALID_ABLATION_ARMS: frozenset[str] = frozenset(
-    {"none", "no_sdid", "with_sdid_passive", "with_sdid_active"}
+    {"none", "no_sdid", "prose_design_doc_only", "with_sdid_passive", "with_sdid_active"}
 )
+
+PROSE_DESIGN_DOC_FILENAME: str = "DESIGN.md"
+
+_SDID_STRIPPED_ARMS: frozenset[str] = frozenset({"no_sdid", "prose_design_doc_only"})
+
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*\n?", re.DOTALL)
+
+_DESIGN_DOC_FORBIDDEN_RE = re.compile(
+    r"(?:\bsdid\b|SPEC_INDEX|system_graph\.json|spec_graph\.json|DOMAIN_PROBES|"
+    r"(?<![A-Za-z0-9_])spec/|(?<![A-Za-z0-9_])\.sdid\b)",
+    re.IGNORECASE,
+)
+
+_DESIGN_DOC_DROP_LINE_RE = re.compile(
+    r"(?:\bsdid\s+(?:spec|ledger|split-audit)\b|SPEC_INDEX\.md|system_graph\.json|"
+    r"spec_graph\.json|DOMAIN_PROBES\.md|\.agents/sdid\.json)",
+    re.IGNORECASE,
+)
+
+_DESIGN_DOC_INLINE_SPEC_PATH_RE = re.compile(r"`?(?<![A-Za-z0-9_])(?:spec/|\.sdid/)[A-Za-z0-9_./*-]+`?")
+_DESIGN_DOC_INLINE_SDID_WORD_RE = re.compile(r"\bSDID\b|\bsdid\b")
 
 _NEUTRAL_PROMPT_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("spec_decision_id", re.compile(r"\bDEC-\d{2,4}\b")),
@@ -77,6 +98,11 @@ def validate_ablation_arm(arm: str) -> str:
             f"Invalid ablation_arm {arm!r}; expected one of {sorted(VALID_ABLATION_ARMS)}"
         )
     return norm
+
+
+def is_sdid_stripped_arm(arm: str) -> bool:
+    """Return True for arms where SDID artifacts and mechanical SDID gates are stripped."""
+    return validate_ablation_arm(arm) in _SDID_STRIPPED_ARMS
 
 
 def validate_neutral_prompt(text: str) -> list[str]:
@@ -303,7 +329,7 @@ def verify_no_sdid_leakage(sandbox_dir: Path) -> list[str]:
 
     tracked = _run_git_checked(sb, "ls-files").splitlines()
     for t in tracked:
-        if t == "spec" or t.startswith("spec/") or t == ".sdid" or t.startswith(".sdid/") or t == ".agents/sdid.json":
+        if t in {"spec", ".sdid", ".agents/sdid.json"} or t.startswith(("spec/", ".sdid/")):
             violations.append(f"[NoSdidLeak] Tracked SDID path remains in orphan index: {t}")
 
     # 3. .agents/rule0.json and .rule0.json have no spec/plugins.sdid/sdid plugin_modules
@@ -338,14 +364,125 @@ def verify_no_sdid_leakage(sandbox_dir: Path) -> list[str]:
     return violations
 
 
+def _sanitize_prose_markdown_for_design_doc(raw_text: str) -> str:
+    """Strip YAML frontmatter and SDID tooling/path pointers while preserving design prose."""
+    body = _FRONTMATTER_RE.sub("", raw_text or "", count=1)
+    cleaned_lines: list[str] = []
+    for line in body.splitlines():
+        if _DESIGN_DOC_DROP_LINE_RE.search(line):
+            continue
+        cleaned = _DESIGN_DOC_INLINE_SPEC_PATH_RE.sub("design doc", line)
+        cleaned = _DESIGN_DOC_INLINE_SDID_WORD_RE.sub("design", cleaned)
+        cleaned = cleaned.replace(".sdid", "design")
+        if _DESIGN_DOC_FORBIDDEN_RE.search(cleaned):
+            continue
+        cleaned_lines.append(cleaned)
+    return "\n".join(cleaned_lines).strip()
+
+
+def synthesize_prose_design_doc(
+    sandbox_dir: Path,
+    *,
+    max_chars: int = 120_000,
+) -> dict[str, Any]:
+    """Assemble a static monolithic `DESIGN.md` from `spec/` Markdown prose (excluding schemas/graphs)."""
+    spec_dir = sandbox_dir / "spec"
+    ordered_md: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_md(path: Path) -> None:
+        rp = path.resolve()
+        if path.is_file() and path.suffix.lower() == ".md" and rp not in seen:
+            seen.add(rp)
+            ordered_md.append(path)
+
+    if spec_dir.is_dir():
+        _add_md(spec_dir / "SPEC_INDEX.md")
+        for sub in ("capabilities", "contracts", "decisions", "hazards", "evals", "references"):
+            sub_dir = spec_dir / sub
+            if sub_dir.is_dir():
+                for p in sorted(sub_dir.glob("*.md")):
+                    _add_md(p)
+        for p in sorted(spec_dir.rglob("*.md")):
+            # Exclude hidden dotfiles and executable conformance/schema directories
+            rel_parts = p.relative_to(spec_dir).parts
+            if any(part.startswith(".") or part in {"schemas", "conformance", "architecture"} for part in rel_parts):
+                continue
+            _add_md(p)
+
+    sections: list[str] = [
+        (
+            "# Repository Architecture & Design Document\n\n"
+            "_Static design reference documenting system capabilities, contracts, architectural decisions, "
+            "and engineering invariants._"
+        )
+    ]
+    used_files = 0
+    for md_path in ordered_md:
+        raw = md_path.read_text(encoding="utf-8", errors="replace")
+        prose = _sanitize_prose_markdown_for_design_doc(raw)
+        if not prose:
+            continue
+        used_files += 1
+        title = md_path.stem.replace("-", " ").replace("_", " ")
+        if prose.startswith("#"):
+            sections.append(prose)
+        else:
+            sections.append(f"## {title}\n\n{prose}")
+
+    combined = "\n\n---\n\n".join(sections).strip() + "\n"
+    truncated = False
+    if len(combined) > max_chars:
+        suffix = "\n\n_(Static design document truncated at benchmark character budget.)_\n"
+        combined = combined[: max(0, max_chars - len(suffix))].rstrip() + suffix
+        truncated = True
+
+    design_path = sandbox_dir / PROSE_DESIGN_DOC_FILENAME
+    design_path.write_text(combined, encoding="utf-8")
+    return {
+        "design_doc_path": PROSE_DESIGN_DOC_FILENAME,
+        "source_md_count": used_files,
+        "design_doc_chars": len(combined),
+        "truncated": truncated,
+    }
+
+
+def verify_prose_design_doc_only(sandbox_dir: Path) -> list[str]:
+    """Fail-closed audit verifying a `prose_design_doc_only` sandbox has DESIGN.md and zero SDID leaks."""
+    violations = verify_no_sdid_leakage(sandbox_dir)
+    sb = sandbox_dir.resolve()
+    design_path = sb / PROSE_DESIGN_DOC_FILENAME
+    if not design_path.is_file():
+        violations.append(f"[ProseDesignDocMissing] Expected static {PROSE_DESIGN_DOC_FILENAME} at sandbox root")
+        return violations
+    text = design_path.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        violations.append(f"[ProseDesignDocEmpty] {PROSE_DESIGN_DOC_FILENAME} is empty")
+    try:
+        tracked = set(_run_git_checked(sb, "ls-files").splitlines())
+        if PROSE_DESIGN_DOC_FILENAME not in tracked:
+            violations.append(f"[ProseDesignDocUntracked] {PROSE_DESIGN_DOC_FILENAME} is not tracked in orphan commit")
+    except AblationIsolationError as exc:
+        violations.append(f"[ProseDesignDocLeak] Failed to inspect tracked files: {exc}")
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if _DESIGN_DOC_FORBIDDEN_RE.search(line):
+            violations.append(
+                f"[ProseDesignDocLeak] {PROSE_DESIGN_DOC_FILENAME}:L{lineno} references SDID tooling or spec/ path"
+            )
+            if len(violations) >= 25:
+                break
+    return violations
+
+
 def export_orphan_repo(
     repo_dir: Path,
     base_commit: str,
     dest_dir: Path,
     *,
     strip_sdid: bool = False,
+    prose_design_doc_only: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Export base_commit via `git archive` into dest_dir, optionally strip SDID, then git init."""
+    """Export base_commit via `git archive` into dest_dir, optionally strip SDID or build DESIGN.md, then git init."""
     assert_sandbox_outside_repo(dest_dir, repo_dir)
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
@@ -365,8 +502,25 @@ def export_orphan_repo(
     _safe_extract_tar_bytes(proc.stdout, dest_dir)
 
     strip_report: dict[str, Any] = {"removed_paths": [], "rule0_config_stripped": False, "doc_lines_stripped": 0}
+    design_doc_report: dict[str, Any] | None = None
+    if prose_design_doc_only:
+        design_doc_report = synthesize_prose_design_doc(dest_dir)
+        strip_sdid = True
+
     if strip_sdid:
         strip_report = strip_sdid_from_sandbox(dest_dir)
+
+    if prose_design_doc_only:
+        strip_report["prose_design_doc"] = design_doc_report
+        agents_md = dest_dir / "AGENTS.md"
+        if agents_md.is_file():
+            agents_text = agents_md.read_text(encoding="utf-8", errors="replace")
+            if PROSE_DESIGN_DOC_FILENAME not in agents_text:
+                agents_md.write_text(
+                    agents_text.rstrip()
+                    + f"\n\nArchitecture and design documentation lives in `{PROSE_DESIGN_DOC_FILENAME}`.\n",
+                    encoding="utf-8",
+                )
 
     _run_git_checked(dest_dir, "init", "-q")
     _run_git_checked(dest_dir, "config", "user.name", "Rule0 Ablation")
@@ -375,7 +529,13 @@ def export_orphan_repo(
     _run_git_checked(dest_dir, "commit", "-q", "--no-verify", "-m", "baseline")
     orphan_sha = _run_git_checked(dest_dir, "rev-parse", "HEAD").strip()
 
-    if strip_sdid:
+    if prose_design_doc_only:
+        leaks = verify_prose_design_doc_only(dest_dir)
+        if leaks:
+            raise AblationIsolationError(
+                "Fail-closed prose_design_doc_only anti-leakage check failed:\n  - " + "\n  - ".join(leaks)
+            )
+    elif strip_sdid:
         leaks = verify_no_sdid_leakage(dest_dir)
         if leaks:
             raise AblationIsolationError(
@@ -425,7 +585,7 @@ def exact_mcnemar_p_value(b_sdid_only_wins: int, c_nosdid_only_wins: int) -> flo
     if n <= 0:
         return None
     k = min(int(b_sdid_only_wins), int(c_nosdid_only_wins))
-    tail = sum(math.comb(n, i) for i in range(0, k + 1)) / (2**n)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2**n)
     return round(min(1.0, 2.0 * tail), 6)
 
 
@@ -551,9 +711,105 @@ def analyze_sdid_ablation(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                     }
                 )
 
+    def _summarize_arm(arm_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        n_arm = len(arm_rows)
+        if n_arm == 0:
+            return {"n": 0}
+        hp = sum(1 for r in arm_rows if bool(r.get("holdout_passed")))
+        fp = sum(1 for r in arm_rows if bool(r.get("first_pass_gates_passed")))
+        arch_chk = [r for r in arm_rows if r.get("arch_invariants_checked")]
+        arch_fail = sum(1 for r in arch_chk if not bool(r.get("arch_invariants_passed", True)))
+        return {
+            "n": n_arm,
+            "holdout_pass_rate": round(hp / n_arm, 4),
+            "first_pass_gates_rate": round(fp / n_arm, 4),
+            "mean_solution_file_jaccard": _mean_or_none([r.get("solution_file_jaccard") for r in arm_rows]),
+            "mean_solution_file_recall": _mean_or_none([r.get("solution_file_recall") for r in arm_rows]),
+            "mean_tokens": _mean_or_none([r.get("total_tokens") for r in arm_rows]),
+            "mean_turns": _mean_or_none([r.get("total_turns") for r in arm_rows]),
+            "mean_exploration_turns": _mean_or_none(
+                [r.get("exploration_turns_before_first_edit") for r in arm_rows]
+            ),
+            "mean_elapsed_s": _mean_or_none([r.get("total_elapsed_seconds") for r in arm_rows]),
+            "arch_fail_rate": round(arch_fail / len(arch_chk), 4) if arch_chk else None,
+        }
+
+    def _summarize_generic_pairs(
+        pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    ) -> dict[str, Any]:
+        n = len(pairs)
+        if n == 0:
+            return {"n_pairs": 0}
+        a_pass = sum(1 for a, _ in pairs if bool(a.get("holdout_passed")))
+        b_pass = sum(1 for _, b in pairs if bool(b.get("holdout_passed")))
+        b_only = sum(1 for a, b in pairs if (not bool(a.get("holdout_passed"))) and bool(b.get("holdout_passed")))
+        a_only = sum(1 for a, b in pairs if bool(a.get("holdout_passed")) and (not bool(b.get("holdout_passed"))))
+        both_pass = sum(1 for a, b in pairs if bool(a.get("holdout_passed")) and bool(b.get("holdout_passed")))
+        both_fail = sum(1 for a, b in pairs if (not bool(a.get("holdout_passed"))) and (not bool(b.get("holdout_passed"))))
+        a_jacc = _mean_or_none([a.get("solution_file_jaccard") for a, _ in pairs])
+        b_jacc = _mean_or_none([b.get("solution_file_jaccard") for _, b in pairs])
+        a_rec = _mean_or_none([a.get("solution_file_recall") for a, _ in pairs])
+        b_rec = _mean_or_none([b.get("solution_file_recall") for _, b in pairs])
+        return {
+            "n_pairs": n,
+            "arm_a_holdout_pass_rate": round(a_pass / n, 4),
+            "arm_b_holdout_pass_rate": round(b_pass / n, 4),
+            "holdout_lift_pp": round(100.0 * (b_pass - a_pass) / n, 2),
+            "arm_b_only_wins": b_only,
+            "arm_a_only_wins": a_only,
+            "both_pass": both_pass,
+            "both_fail": both_fail,
+            "mcnemar_p_value": exact_mcnemar_p_value(b_only, a_only),
+            "arm_a_mean_jaccard": a_jacc,
+            "arm_b_mean_jaccard": b_jacc,
+            "arm_a_mean_recall": a_rec,
+            "arm_b_mean_recall": b_rec,
+            "arm_a_mean_tokens": _mean_or_none([a.get("total_tokens") for a, _ in pairs]),
+            "arm_b_mean_tokens": _mean_or_none([b.get("total_tokens") for _, b in pairs]),
+            "arm_a_mean_turns": _mean_or_none([a.get("total_turns") for a, _ in pairs]),
+            "arm_b_mean_turns": _mean_or_none([b.get("total_turns") for _, b in pairs]),
+            "arm_a_mean_exploration_turns": _mean_or_none(
+                [a.get("exploration_turns_before_first_edit") for a, _ in pairs]
+            ),
+            "arm_b_mean_exploration_turns": _mean_or_none(
+                [b.get("exploration_turns_before_first_edit") for _, b in pairs]
+            ),
+            "arm_a_mean_elapsed_s": _mean_or_none([a.get("total_elapsed_seconds") for a, _ in pairs]),
+            "arm_b_mean_elapsed_s": _mean_or_none([b.get("total_elapsed_seconds") for _, b in pairs]),
+        }
+
+    arm_summaries = {arm_name: _summarize_arm(arm_rows) for arm_name, arm_rows in sorted(by_arm.items())}
+
+    pairwise_comparisons: dict[str, dict[str, Any]] = {}
+    ordered_pairs = [
+        ("no_sdid", "prose_design_doc_only"),
+        ("prose_design_doc_only", primary_with_arm),
+        ("no_sdid", primary_with_arm),
+    ]
+    for arm_a, arm_b in ordered_pairs:
+        if arm_a == arm_b:
+            continue
+        p_recs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+        for _key, arms_map in sorted(pair_buckets.items()):
+            if arm_a in arms_map and arm_b in arms_map:
+                p_recs.append((arms_map[arm_a], arms_map[arm_b]))
+        if not p_recs:
+            continue
+        by_cell: dict[str, list[tuple[Mapping[str, Any], Mapping[str, Any]]]] = defaultdict(list)
+        for ra, rb in p_recs:
+            by_cell[f"{ra.get('model')} ({ra.get('effort')})"].append((ra, rb))
+        pairwise_comparisons[f"{arm_a}__vs__{arm_b}"] = {
+            "arm_a": arm_a,
+            "arm_b": arm_b,
+            "overall": _summarize_generic_pairs(p_recs),
+            "by_model_effort": {c: _summarize_generic_pairs(ps) for c, ps in sorted(by_cell.items())},
+        }
+
     return {
         "primary_with_arm": primary_with_arm,
         "arms_present": sorted(by_arm.keys()),
+        "arm_summaries": arm_summaries,
+        "pairwise_comparisons": pairwise_comparisons,
         "overall_paired": overall,
         "by_model_effort": per_model_effort,
         "downgrade_equivalences": downgrade_equivalences,
@@ -561,12 +817,75 @@ def analyze_sdid_ablation(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 def render_ablation_markdown(ablation: Mapping[str, Any]) -> str:
-    """Render concise Markdown report for SDID causal ablation results."""
+    """Render concise Markdown report for 2-arm or 3-arm SDID causal ablation results."""
     ov = ablation.get("overall_paired") or {}
+    arms_present = list(ablation.get("arms_present") or [])
+    arm_summaries = ablation.get("arm_summaries") or {}
+    pairwise = ablation.get("pairwise_comparisons") or {}
+    primary_with = str(ablation.get("primary_with_arm", "with_sdid"))
+
     lines = [
-        "## SDID Causal Ablation (`NO_SDID` vs. `" + str(ablation.get("primary_with_arm", "with_sdid")) + "`)",
+        "## SDID Causal Ablation (`NO_SDID` vs. `" + primary_with + "`)",
         "",
     ]
+
+    if len(arm_summaries) >= 3 or "prose_design_doc_only" in arms_present:
+        lines.extend(
+            [
+                "### Multi-Arm Summary",
+                "",
+                "| Arm | N | Holdout Pass | 1st-Pass Gates | Mean Jaccard | Mean Recall | Mean Tokens | Mean Turns | Mean Wall (s) |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        preferred_order = ["no_sdid", "prose_design_doc_only", "with_sdid_passive", "with_sdid_active"]
+        ordered_arms = [a for a in preferred_order if a in arm_summaries] + [
+            a for a in sorted(arm_summaries) if a not in preferred_order
+        ]
+        for arm_name in ordered_arms:
+            st = arm_summaries[arm_name]
+            j_str = f"{st['mean_solution_file_jaccard']:.3f}" if st.get("mean_solution_file_jaccard") is not None else "n/a"
+            r_str = f"{st['mean_solution_file_recall']:.3f}" if st.get("mean_solution_file_recall") is not None else "n/a"
+            tk_str = f"{st['mean_tokens']:.0f}" if st.get("mean_tokens") is not None else "n/a"
+            tn_str = f"{st['mean_turns']:.1f}" if st.get("mean_turns") is not None else "n/a"
+            el_str = f"{st['mean_elapsed_s']:.1f}" if st.get("mean_elapsed_s") is not None else "n/a"
+            lines.append(
+                f"| `{arm_name}` | {st['n']} | {st['holdout_pass_rate']:.1%} | "
+                f"{st['first_pass_gates_rate']:.1%} | {j_str} | {r_str} | {tk_str} | {tn_str} | {el_str} |"
+            )
+        lines.append("")
+
+        if pairwise:
+            lines.extend(
+                [
+                    "### Pairwise Contrasts",
+                    "",
+                    "| Contrast (`Arm A → Arm B`) | Pairs | Arm A Pass | Arm B Pass | Lift (pp) | B-only / A-only | McNemar p | Jaccard (`A → B`) |",
+                    "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+                ]
+            )
+            for key in (
+                "no_sdid__vs__prose_design_doc_only",
+                f"prose_design_doc_only__vs__{primary_with}",
+                f"no_sdid__vs__{primary_with}",
+            ):
+                comp = pairwise.get(key)
+                if not comp:
+                    continue
+                co = comp.get("overall") or {}
+                if not co.get("n_pairs"):
+                    continue
+                p_str = f"{co['mcnemar_p_value']:.4f}" if co.get("mcnemar_p_value") is not None else "n/a"
+                ja = f"{co['arm_a_mean_jaccard']:.3f}" if co.get("arm_a_mean_jaccard") is not None else "n/a"
+                jb = f"{co['arm_b_mean_jaccard']:.3f}" if co.get("arm_b_mean_jaccard") is not None else "n/a"
+                lines.append(
+                    f"| `{comp['arm_a']}` → `{comp['arm_b']}` | {co['n_pairs']} | "
+                    f"{co['arm_a_holdout_pass_rate']:.1%} | {co['arm_b_holdout_pass_rate']:.1%} | "
+                    f"{co['holdout_lift_pp']:+.1f} | `{co['arm_b_only_wins']} / {co['arm_a_only_wins']}` | "
+                    f"{p_str} | `{ja} → {jb}` |"
+                )
+            lines.append("")
+
     if not ov.get("n_pairs"):
         lines.append("_No paired `no_sdid` vs `with_sdid_*` runs found yet._\n")
         return "\n".join(lines)

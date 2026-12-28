@@ -37,11 +37,13 @@ if __package__ in (None, ""):
         sys.path.insert(0, _THIS_ROOT)
 
 from benchmarks.sdid_ablation import (
+    PROSE_DESIGN_DOC_FILENAME,
     VALID_ABLATION_ARMS,
     AblationIsolationError,
     assert_neutral_prompt,
     collect_active_sdid_context,
     export_orphan_repo,
+    is_sdid_stripped_arm,
     validate_ablation_arm,
 )
 
@@ -529,7 +531,8 @@ def prepare_worktree(
                 repo_dir,
                 resolved_base,
                 wt_dir,
-                strip_sdid=(arm_norm == "no_sdid"),
+                strip_sdid=is_sdid_stripped_arm(arm_norm),
+                prose_design_doc_only=(arm_norm == "prose_design_doc_only"),
             )
         except AblationIsolationError as exc:
             raise HarnessError(str(exc)) from exc
@@ -546,10 +549,15 @@ def prepare_worktree(
     if src_venv.is_dir() and not wt_venv.exists() and not wt_venv.is_symlink():
         wt_venv.symlink_to(src_venv)
 
-    # Write clean zero-future-hint prompt file (strictly SDID-neutral for no_sdid arm)
+    # Write clean zero-future-hint prompt file (strictly SDID-neutral for stripped arms)
     if arm_norm == "no_sdid":
         standards_line = (
             "Follow repository coding and testing standards (`AGENTS.md` and `.agents/rule0.json` if present).\n"
+        )
+    elif arm_norm == "prose_design_doc_only":
+        standards_line = (
+            f"Follow repository coding, design, and testing standards "
+            f"(`AGENTS.md`, `{PROSE_DESIGN_DOC_FILENAME}`, and `.agents/rule0.json` if present).\n"
         )
     else:
         standards_line = (
@@ -893,12 +901,16 @@ def evaluate_attempt(
         ta_ok = ta_rc == 0 and not ta_to
     ta_violations = len(ta_rules) if ta_rules else (0 if ta_ok else 1)
 
-    # 3. sdid spec --check (when repo has spec/, sdid is installed, and not in no_sdid control arm)
+    # 3. sdid spec --check (when repo has spec/, sdid is installed, and not in an SDID-stripped control arm)
     sdid_ok = True
     sdid_violations = 0
     sdid_rules: list[str] = []
     sdid_out_sanitized = ""
-    if ablation_arm != "no_sdid" and sdid_cmd is not None and (wt_dir / "spec").is_dir():
+    if (
+        (ablation_arm not in {"no_sdid", "prose_design_doc_only"})
+        and sdid_cmd is not None
+        and (wt_dir / "spec").is_dir()
+    ):
         scmd = [
             *sdid_cmd,
             "spec",
@@ -1213,14 +1225,20 @@ def _apply_candidate_patch_to_holdout(
 ) -> None:
     """Apply candidate patch into ``holdout_wt``; fail closed on any conflict.
 
-    In ``no_sdid`` ablation mode, ``strip_sdid_surface()`` mutated ``.agents/rule0.json``
-    inside the orphan sandbox. If the candidate legitimately edited ``.agents/rule0.json``,
-    re-apply the rest of the patch via ``--exclude=.agents/rule0.json`` and deep-merge only
-    the candidate's JSON delta (relative to ``sandbox_base_commit:.agents/rule0.json``) onto
-    the unstripped ``holdout_wt/.agents/rule0.json``.
+    In SDID-stripped ablation modes (``no_sdid`` / ``prose_design_doc_only``),
+    ``strip_sdid_from_sandbox()`` mutated ``.agents/rule0.json`` (and
+    ``prose_design_doc_only`` synthesized ``DESIGN.md``) inside the orphan sandbox.
+    Exclude synthetic ``DESIGN.md`` when absent from ``holdout_wt``, and if the
+    candidate legitimately edited ``.agents/rule0.json``, re-apply the rest of
+    the patch via ``--exclude=.agents/rule0.json`` and deep-merge only the
+    candidate's JSON delta onto the unstripped ``holdout_wt/.agents/rule0.json``.
     """
+    base_excludes: list[str] = []
+    if ablation_arm == "prose_design_doc_only" and not (holdout_wt / PROSE_DESIGN_DOC_FILENAME).exists():
+        base_excludes.append(f"--exclude={PROSE_DESIGN_DOC_FILENAME}")
+
     rc_apply, _, err_apply, _, _ = _run_cmd(
-        ["git", "-C", str(holdout_wt), "apply", "--whitespace=nowarn", str(patch_path)],
+        ["git", "-C", str(holdout_wt), "apply", "--whitespace=nowarn", *base_excludes, str(patch_path)],
         cwd=holdout_wt,
         timeout=60,
     )
@@ -1231,7 +1249,7 @@ def _apply_candidate_patch_to_holdout(
     holdout_cfg_path = holdout_wt / ".agents" / "rule0.json"
     cand_cfg_path = wt_dir / ".agents" / "rule0.json"
     if (
-        ablation_arm != "no_sdid"
+        ablation_arm not in {"no_sdid", "prose_design_doc_only"}
         or rule0_rel not in err_apply
         or not holdout_cfg_path.is_file()
         or not cand_cfg_path.is_file()
@@ -1245,6 +1263,7 @@ def _apply_candidate_patch_to_holdout(
             str(holdout_wt),
             "apply",
             "--whitespace=nowarn",
+            *base_excludes,
             f"--exclude={rule0_rel}",
             str(patch_path),
         ],
@@ -1303,6 +1322,9 @@ def evaluate_holdout(
 
     # Historical comparison metrics (anonymized counts/ratios only; never leak file paths)
     solution_files = _historical_changed_files(repo_dir, base_commit, task.solution_commit)
+    # Do not artificially penalize `prose_design_doc_only` agents that also update the synthetic DESIGN.md
+    if ablation_arm == "prose_design_doc_only" and PROSE_DESIGN_DOC_FILENAME not in solution_files:
+        candidate_files.discard(PROSE_DESIGN_DOC_FILENAME)
     rework_files: set[str] = set()
     for rw_sha in task.rework_commits:
         parent_out = _git(repo_dir, "rev-parse", f"{rw_sha}^1", check=False).strip()

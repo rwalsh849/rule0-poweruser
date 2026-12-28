@@ -5,10 +5,12 @@
 ## Components
 
 - `benchmarks/eval_effort_harness.py` — Isolated Git worktree / orphan-archive replay harness, per-attempt mechanical gate evaluator (`rule0 guard`, `rule0 test-audit`, `sdid spec`, `rule0 review-pack`, test suite, diff micro-mutation), holdout / post-rework test overlay evaluator, leak-guard sanitizer, and JSONL logger.
-- `benchmarks/sdid_ablation.py` — Airtight `no_sdid` orphan-export sandbox stripper & leakage verifier (`verify_no_sdid_leakage()`), paired McNemar significance analyzer, and Model-Downgrade Equivalence reporter.
+- `benchmarks/sdid_ablation.py` — Airtight `no_sdid` and `prose_design_doc_only` (`DESIGN.md`) orphan-export sandbox builder & leakage verifiers (`verify_no_sdid_leakage()`, `verify_prose_design_doc_only()`), 2-arm/3-arm paired McNemar significance analyzer, and Model-Downgrade Equivalence reporter.
+- `benchmarks/grade_subagent_ablation.py` — Reusable incremental subagent-transcript grader, fail-closed transcript sandbox-isolation auditor (`audit_transcript_sandbox_isolation()`), and leak-guarded anonymized JSONL/JSON bundle exporter (`grade` and `export-bundle` CLI subcommands).
 - `benchmarks/eval_effort_analyze.py` — Pure-stdlib statistical analyzer computing exact ROC-AUC, PR-AUC, Spearman/Pearson correlations, permutation p-values, single- and multi-signal escalation threshold grid search, counterfactual `low` -> `high` escalation lift simulation, discriminating-oracle & effort-separation sensitivity analysis, paired SDID ablation breakdowns, and anonymized JSON + Markdown reports.
 - `benchmarks/reports/issue_276_empirical_report.md` — Strictly anonymized 144-run empirical effort & escalation benchmark report (`12` historical issues × `4` model families × `3` effort tiers across `4` anonymized repos; raw data in `issue_276_runs_anonymized.jsonl` and `issue_276_analysis.json`).
 - `benchmarks/reports/sdid_ablation_v1_report.md` — Strictly anonymized 64-run (`32`-pair, `0`-leak) causal SDID ablation report (`8` historical issues × `2` arms `no_sdid` vs. `with_sdid_active` × `4` models/efforts across `4` anonymized repos; raw data in `sdid_ablation_v1_runs_anonymized.jsonl` and `sdid_ablation_v1_analysis.json`).
+- `benchmarks/reports/sdid_ablation_v2_three_arm_report.md` — Strictly anonymized 54-run (`18`-triplet, `0`-leak) 3-arm SDID ablation report isolating static `prose_design_doc_only` (`DESIGN.md`) from `no_sdid` and `with_sdid_active` (`6` historical public-contract issues × `3` arms × `3` Gemini tiers including `Carbon High`, `Neon High`, and `Hydrogen Medium` across `5` anonymized repos; raw data in `sdid_ablation_v2_three_arm_runs_anonymized.jsonl` and `sdid_ablation_v2_three_arm_analysis.json`).
 
 ## Anonymization & Safety Guarantees
 

@@ -45,8 +45,8 @@
       "id": "benchmarks",
       "name": "Multi-Model Effort Benchmark Harness & Analyzer",
       "tier": "domain",
-      "purpose": "Reproducible multi-model / effort-tier benchmark runner and statistical analyzer for agent task difficulty and cost/quality curves.",
-      "depends_on": [],
+      "purpose": "Reproducible multi-model / effort-tier benchmark runner, subagent transcript grader, and statistical analyzer for agent task difficulty and cost/quality curves.",
+      "depends_on": ["subagent_telemetry"],
       "forbidden_deps": ["queue_tracker", "train_worktree", "cli_entrypoint"],
       "capabilities": ["CAP-005"],
       "module_globs": ["benchmarks/*.py"]
