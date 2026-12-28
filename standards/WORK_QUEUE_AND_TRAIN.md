@@ -41,6 +41,9 @@ When executing inside a stateless remote sandbox that lacks local datasets, GPUs
    - Preview with `python3 rule0/train.py --promote-main --dry-run`, present the **Integration Train Manifest**, and wait for explicit human approval before touching `origin/main`.
    - Upon explicit approval, run `python3 rule0/train.py --promote-main` (never auto-invoked during batch sweeps): it enforces fast-forward ancestry (directing diverged trains to `--merge-main`), executes `--check-promotion-gate` (and optional `--check-api-drift`), pushes `<base>:<default_branch>`, parses ONLY closing keywords (`Closes|Fixes|Resolves #N`, strictly skipping `Refs #N` / `Part of #N`), and idempotently invokes `rule0/queue.py resolve --verify-on-main`.
    - **Server-Side Defense-in-Depth Backstop:** Wire [`enforcement/github-actions/rule0-resolve-main.yml`](../enforcement/github-actions/rule0-resolve-main.yml) on `push` to the default branch so manual terminal pushes, Web UI merges, or hookless harnesses also close landed closing-keyword issues idempotently with zero duplicate comments.
+4. **Remote & Local Branch Hygiene:**
+   - Enable GitHub's automatic head-branch deletion on every consumer repository (`gh repo edit --delete-branch-on-merge`) so merged PR branches do not accumulate and slow `git fetch` or paginated API calls (PR history and `refs/pull/<N>/*` are preserved).
+   - Enable `git config --global fetch.prune true` on developer hosts; `poweruser train`, `poweruser worktree`, and `poweruser bootstrap` also pass `--prune` on `git fetch origin` while keeping `poweruser worktree` strictly local-only.
 
 ---
 

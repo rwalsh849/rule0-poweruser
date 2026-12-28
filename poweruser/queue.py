@@ -38,10 +38,12 @@ from poweruser import __version__
 from poweruser._queue_lifecycle import (
     NEEDS_DESIGN_APPROVAL_LABEL,
     WORKTREE_HARD_BLOCKING_LABELS,
+    apply_pr_area_labels as _apply_pr_area_labels_impl,
     cleanup_push_issue_labels,
     create_git_worktree,
     extract_closing_issue_numbers as extract_closing_issue_numbers,
     extract_pr_closing_issues as extract_pr_closing_issues,
+    infer_pr_area_labels as _infer_pr_area_labels_impl,
     is_active_claim_label,
     load_pr_body_file as load_pr_body_file,
     load_pr_metadata_from_event_file as load_pr_metadata_from_event_file,
@@ -699,6 +701,25 @@ class GitHubTrackerBackend:
             {"body": body},
             self.token,
         )
+
+    def list_pr_files(self, pr_number: int) -> List[str]:
+        pr_num = _parse_github_issue_id(pr_number)
+        files: List[str] = []
+        for page in range(1, 31):
+            batch = self.requester(
+                "GET",
+                f"{GITHUB_API_BASE}/repos/{self.repo}/pulls/{pr_num}/files?per_page=100&page={page}",
+                None,
+                self.token,
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            for item in batch:
+                if isinstance(item, dict) and item.get("filename"):
+                    files.append(str(item["filename"]))
+            if len(batch) < 100:
+                break
+        return files
 
     def create_pr(
         self,
@@ -1671,6 +1692,68 @@ def promote_pr(
     return eff_tracker.promote_pr(pr_number=pr_number, validation_summary=validation_summary)
 
 
+def infer_pr_areas(
+    repo: str,
+    cfg: Optional[ProjectConfig] = None,
+    token: str = "",
+    *,
+    files: Sequence[str] = (),
+    pr_title: str = "",
+    pr_body: str = "",
+    areas: Sequence[str] = (),
+    exclude_numbers: Sequence[int] = (),
+    requester: GitHubRequester = default_github_request,
+    tracker: Optional[IssueTrackerBackend] = None,
+) -> Dict[str, Any]:
+    """Infer canonical `area:*` labels for a PR (file globs -> referenced issues/PRs fallback; fail-closed)."""
+    eff_cfg = _resolve_effective_cfg(cfg)
+    eff_tracker = _resolve_effective_tracker(repo, token, requester, tracker)
+    return _infer_pr_area_labels_impl(
+        eff_tracker,
+        eff_cfg,
+        files=files,
+        pr_title=pr_title,
+        pr_body=pr_body,
+        areas=areas,
+        github_repo=repo if "/" in repo else eff_cfg.github_repo,
+        exclude_numbers=exclude_numbers,
+        infer_from_paths_fn=infer_area_labels_from_paths,
+        normalize_areas_fn=normalize_area_labels,
+    )
+
+
+def label_pr(
+    repo: str,
+    cfg: Optional[ProjectConfig] = None,
+    token: str = "",
+    *,
+    pr_number: int,
+    files: Optional[Sequence[str]] = None,
+    areas: Sequence[str] = (),
+    pr_title: Optional[str] = None,
+    pr_body: Optional[str] = None,
+    dry_run: bool = False,
+    requester: GitHubRequester = default_github_request,
+    tracker: Optional[IssueTrackerBackend] = None,
+) -> Dict[str, Any]:
+    """Infer and idempotently apply canonical `area:*` labels to a pull request (`#28`)."""
+    eff_cfg = _resolve_effective_cfg(cfg)
+    eff_tracker = _resolve_effective_tracker(repo, token, requester, tracker)
+    return _apply_pr_area_labels_impl(
+        eff_tracker,
+        eff_cfg,
+        pr_number=pr_number,
+        files=files,
+        areas=areas,
+        pr_title=pr_title,
+        pr_body=pr_body,
+        github_repo=repo if "/" in repo else eff_cfg.github_repo,
+        dry_run=dry_run,
+        infer_from_paths_fn=infer_area_labels_from_paths,
+        normalize_areas_fn=normalize_area_labels,
+    )
+
+
 def _probe_windows_free_ram_gb() -> Optional[float]:
     import ctypes
 
@@ -1828,6 +1911,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_prom = sub.add_parser("promote")
     p_prom.add_argument("pr", type=int)
     p_prom.add_argument("--validation-summary", required=True)
+
+    p_lpr = sub.add_parser("label-pr")
+    p_lpr.add_argument("pr", type=int)
+    p_lpr.add_argument("--area", action="append", default=[])
+    p_lpr.add_argument("--files", nargs="*", default=None)
+    p_lpr.add_argument("--pr-title", default=None)
+    p_lpr.add_argument("--pr-body", default=None)
+    p_lpr.add_argument("--dry-run", action="store_true")
 
     p_mi = sub.add_parser("mark-integrated")
     p_mi.add_argument("issues", nargs="+", type=str)
@@ -2006,6 +2097,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out = retarget_pr(target, "", pr_number=args.pr, base=args.base, dry_run=args.dry_run, tracker=tracker)
         elif args.command == "promote":
             out = promote_pr(target, "", pr_number=args.pr, validation_summary=args.validation_summary, tracker=tracker)
+        elif args.command == "label-pr":
+            out = label_pr(
+                target,
+                cfg,
+                "",
+                pr_number=args.pr,
+                files=args.files,
+                areas=args.area,
+                pr_title=args.pr_title,
+                pr_body=args.pr_body,
+                dry_run=args.dry_run,
+                tracker=tracker,
+            )
         elif args.command == "mark-integrated":
             out = mark_integrated(
                 target,

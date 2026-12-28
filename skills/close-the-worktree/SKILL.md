@@ -60,3 +60,5 @@ Otherwise retain the branch (never `-D` without explicit authorization).
 ## Step 5 — Post-Removal Verification
 
 Run `git -C "<main_repo_root>" worktree list`, confirm `<worktree_path>` is gone, and report removed path, branch disposition (`deleted -d` vs. `retained`), repo cleanup notes, and `ssc` reminder.
+
+> **Remote Branch Hygiene (Recommended Repo/Host Setup):** `poweruser worktree` and `poweruser bootstrap` prune stale local `refs/remotes/origin/*` tracking refs automatically via `git fetch origin --prune --quiet` while remaining strictly local-only. To prevent merged remote branches from accumulating on GitHub, enable automatic branch deletion on the repo (`gh repo edit --delete-branch-on-merge`) and set `git config --global fetch.prune true`.

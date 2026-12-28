@@ -573,9 +573,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cfg = load_config(primary_repo, config_path=args.config)
 
     if not args.no_fetch:
-        fetch_proc = _run(["git", "-C", str(primary_repo), "fetch", "origin", "--quiet"], timeout=30.0)
+        fetch_proc = _run(["git", "-C", str(primary_repo), "fetch", "origin", "--prune", "--quiet"], timeout=30.0)
         if fetch_proc.returncode != 0:
-            print(f"ERROR: Fail-closed abort — `git fetch origin` failed ({fetch_proc.stderr.strip()}).", file=sys.stderr)
+            print(f"ERROR: Fail-closed abort — `git fetch origin --prune` failed ({fetch_proc.stderr.strip()}).", file=sys.stderr)
             return 2
 
     state_dir: Optional[Path] = args.state_dir
