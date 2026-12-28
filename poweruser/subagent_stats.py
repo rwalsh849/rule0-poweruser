@@ -1058,6 +1058,77 @@ def repair_db_metadata(
     return counts
 
 
+_STALE_MODEL_PIN_RE = re.compile(
+    r"\bgemini-(?:\d+(?:\.\d+)?-)?(?P<family>hydrogen|helium)(?:-(?P<effort>low|medium|high|xhigh))?\b",
+    re.IGNORECASE,
+)
+_STALE_MODEL_NEGATION_RE = re.compile(
+    r"\b(?:avoid|never|do\s+not|don't|instead\s+of|rather\s+than|deprecated|stale|ban(?:ned)?|exclude|forbid|warn(?:s|ing)?|vs\.?|versus|beat|outperform|worse\s+than)\b",
+    re.IGNORECASE,
+)
+
+
+def audit_repo_model_pins(repo_root: Path) -> list[dict[str, Any]]:
+    """Scan repo agent rules/skills/AGENTS.md for hardcoded stale `hydrogen`/`helium` model pins.
+
+    Returns structured advisory entries (`path`, `line`, `model_token`, `model_family`,
+    `recommended_replacement`, `excerpt`) while ignoring warning/comparison prose and
+    benchmark tables that explicitly discourage those families.
+    """
+    root = Path(repo_root).resolve()
+    candidates: list[Path] = []
+    agents_md = root / "AGENTS.md"
+    if agents_md.is_file():
+        candidates.append(agents_md)
+    for rel_dir in (".agents/rules", ".agents/skills"):
+        d = root / rel_dir
+        if d.is_dir():
+            for p in sorted(d.rglob("*.md")):
+                if p.is_file():
+                    candidates.append(p)
+
+    findings: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int, str]] = set()
+    for md_path in candidates:
+        rel = md_path.relative_to(root).as_posix()
+        try:
+            lines = md_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for lineno, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            matches = list(_STALE_MODEL_PIN_RE.finditer(line))
+            if not matches:
+                continue
+            if _STALE_MODEL_NEGATION_RE.search(line):
+                continue
+            for m in matches:
+                tok = m.group(0).lower()
+                fam = m.group("family").lower()
+                eff = (m.group("effort") or "").lower()
+                key = (rel, lineno, tok)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                if eff in ("low", "medium"):
+                    repl = "gemini-neon (medium) or gemini-carbon (low)"
+                else:
+                    repl = "gemini-neon (high)"
+                findings.append(
+                    {
+                        "path": rel,
+                        "line": lineno,
+                        "model_token": tok,
+                        "model_family": f"gemini-{fam}",
+                        "recommended_replacement": repl,
+                        "excerpt": stripped[:160],
+                    }
+                )
+    return findings
+
+
 def generate_report(
     db_path: Path,
     *,
@@ -1065,6 +1136,7 @@ def generate_report(
     cache_weight: float | None = None,
     output_weight: float | None = None,
     source_kind: str | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Compute live Pareto, token/cache, and idle-gap survival summaries directly from SQLite."""
     conn = open_db(db_path)
@@ -1138,6 +1210,7 @@ def generate_report(
 
         total_in = int(totals_row["total_input"])
         total_ca = int(totals_row["total_cache_read"])
+        stale_pins = audit_repo_model_pins(repo_root) if repo_root is not None else []
         return {
             "pricing_profile": prof_label,
             "weights": {"uncached_input": uw, "cache_read": cw, "output": ow},
@@ -1150,6 +1223,7 @@ def generate_report(
                 "overall_cache_hit_pct": round(100.0 * total_ca / total_in, 2) if total_in > 0 else 0.0,
             },
             "by_model_effort": [dict(r) for r in model_rows],
+            "stale_model_pins": stale_pins,
         }
     finally:
         conn.close()
@@ -1180,6 +1254,21 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
             f"{r['mean_output_k']:.1f}k | {r['mean_peak_ctx_k']:.1f}k | {r['cache_hit_pct']:.1f}% | "
             f"{r['cold_wipes_5m']}/{r['idle_gaps_5m']} | {fp} | {ho} | {comp} | {r['gate_exhaustions']} |"
         )
+    stale_pins = report.get("stale_model_pins") or []
+    if stale_pins:
+        lines.extend(
+            [
+                "",
+                "## Stale Model Pins Detected (`hydrogen` / `helium`)",
+                "",
+                "| File | Line | Stale Pin | Recommended Replacement |",
+                "| :--- | ---: | :--- | :--- |",
+            ]
+        )
+        for sp in stale_pins:
+            lines.append(
+                f"| `{sp['path']}` | {sp['line']} | `{sp['model_token']}` | `{sp['recommended_replacement']}` |"
+            )
     lines.append("")
     return "\n".join(lines)
 
@@ -1418,6 +1507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cache_weight=args.cache_weight,
             output_weight=args.output_weight,
             source_kind=args.source_kind,
+            repo_root=args.repo_root,
         )
         if args.json:
             print(json.dumps(rep, indent=2))

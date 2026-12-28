@@ -23,6 +23,7 @@ from poweruser.subagent_hook import (
     install_antigravity_subagent_hook,
 )
 from poweruser.subagent_stats import (
+    audit_repo_model_pins,
     generate_report,
     infer_live_task_type,
     normalize_repo_alias,
@@ -1006,6 +1007,59 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
             )
             self.assertEqual(proc_failopen.returncode, 0, proc_failopen.stderr)
             self.assertEqual(json.loads(proc_failopen.stdout), {"continue": True})
+
+    def test_audit_repo_model_pins_dual_profile_and_report_rendering(self) -> None:
+        for profile in ("profile_a", "profile_b"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / f"repo_{profile}"
+                (root / ("src" if profile == "profile_a" else "backend")).mkdir(parents=True)
+                (root / ".agents" / "rules").mkdir(parents=True)
+                (root / ".agents" / "skills" / "start-sdlc-session").mkdir(parents=True)
+
+                # Explicit warning/negation lines MUST NOT trigger false positives
+                (root / "AGENTS.md").write_text(
+                    "# Guide\nAvoid `gemini-4-hydrogen-high` and never use `gemini-helium-low` on swarms.\n",
+                    encoding="utf-8",
+                )
+                # Actual stale hardcoded model pins MUST be flagged
+                (root / ".agents" / "rules" / "session.md").write_text(
+                    "Use `gemini-4-hydrogen-medium` for merge-train and `gemini-4-hydrogen-high` for workers.\n",
+                    encoding="utf-8",
+                )
+                (root / ".agents" / "skills" / "start-sdlc-session" / "SKILL.md").write_text(
+                    '1. worker (`model: "gemini-helium-low"`)\n'
+                    '2. Prefer `gemini-4-neon-high` instead of `gemini-4-hydrogen-high`.\n',
+                    encoding="utf-8",
+                )
+
+                findings = audit_repo_model_pins(root)
+                tokens = [(f["path"], f["model_token"], f["recommended_replacement"]) for f in findings]
+                self.assertEqual(len(findings), 3, findings)
+                self.assertIn(
+                    (".agents/rules/session.md", "gemini-4-hydrogen-medium", "gemini-neon (medium) or gemini-carbon (low)"),
+                    tokens,
+                )
+                self.assertIn(
+                    (".agents/rules/session.md", "gemini-4-hydrogen-high", "gemini-neon (high)"),
+                    tokens,
+                )
+                self.assertIn(
+                    (
+                        ".agents/skills/start-sdlc-session/SKILL.md",
+                        "gemini-helium-low",
+                        "gemini-neon (medium) or gemini-carbon (low)",
+                    ),
+                    tokens,
+                )
+
+                db_path = Path(td) / "subagent.db"
+                open_db(db_path).close()
+                rep = generate_report(db_path, repo_root=root)
+                self.assertEqual(len(rep["stale_model_pins"]), 3)
+                md = render_report_markdown(rep)
+                self.assertIn("## Stale Model Pins Detected (`hydrogen` / `helium`)", md)
+                self.assertIn("`gemini-4-hydrogen-high`", md)
+                self.assertIn("`gemini-neon (high)`", md)
 
 
 if __name__ == "__main__":
