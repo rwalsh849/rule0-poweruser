@@ -19,6 +19,10 @@ from benchmarks.eval_effort_harness import (
     load_manifest,
     prepare_worktree,
 )
+from benchmarks.grade_subagent_ablation import (
+    audit_transcript_sandbox_isolation,
+    export_anonymized_bundle,
+)
 from benchmarks.sdid_ablation import (
     PROSE_DESIGN_DOC_FILENAME,
     AblationIsolationError,
@@ -857,6 +861,143 @@ class TestSdidAblationIsolationAndAnalysis(unittest.TestCase):
         self.assertIn("### Multi-Arm Summary", md)
         self.assertIn("### Pairwise Contrasts", md)
         self.assertIn("`prose_design_doc_only` → `with_sdid_active`", md)
+
+    def test_transcript_sandbox_isolation_auditor_and_bundle_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src_repo = root / "src_repo"
+            venv_dir = src_repo / ".venv"
+            sb_root = root / "sandboxes"
+            sb_mine = sb_root / "run_a"
+            sb_other = sb_root / "run_b"
+            for d in (src_repo, venv_dir, sb_mine, sb_other):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # 1. Clean transcript: reads inside own sandbox and invokes allowed venv python only
+            clean_tr = root / "clean.jsonl"
+            clean_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": f"Use {venv_dir}/bin/python"}),
+                        json.dumps({"type": "TOOL", "tool": "read_file", "args": {"Path": f"{sb_mine}/worktree/app.py"}}),
+                        json.dumps({"type": "TOOL", "tool": "run_command", "args": {"CommandLine": f"{venv_dir}/bin/python -m pytest"}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                audit_transcript_sandbox_isolation(
+                    clean_tr,
+                    sandbox_dir=sb_mine,
+                    sandbox_root=sb_root,
+                    forbidden_source_roots=[src_repo],
+                    allowed_prefixes=[venv_dir],
+                ),
+                [],
+            )
+
+            # 2. Leaky transcript: reads source repo AND sibling sandbox
+            leaky_tr = root / "leaky.jsonl"
+            leaky_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": "prompt"}),
+                        json.dumps({"type": "TOOL", "tool": "read_file", "args": {"Path": f"{src_repo}/spec/DEC-001.md"}}),
+                        json.dumps({"type": "TOOL", "tool": "grep_search", "args": {"SearchPath": f"{sb_other}/worktree"}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            leaks = audit_transcript_sandbox_isolation(
+                leaky_tr,
+                sandbox_dir=sb_mine,
+                sandbox_root=sb_root,
+                forbidden_source_roots=[src_repo],
+                allowed_prefixes=[venv_dir],
+            )
+            self.assertEqual(len(leaks), 2, leaks)
+            self.assertTrue(any("source_repo_access" in x for x in leaks), leaks)
+            self.assertTrue(any("sibling_sandbox_access" in x for x in leaks), leaks)
+
+            # 3. Anonymized bundle export merges telemetry_extra and fails closed on forbidden tokens
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "forbidden_leak_tokens": ["SECRET_PRIVATE_REPO"],
+                        "tasks": [
+                            {
+                                "task_id": "t1",
+                                "repo_alias": "repo_1",
+                                "repo_path": str(src_repo),
+                                "base_commit": "HEAD",
+                                "solution_commit": "HEAD",
+                                "task_type": "pure_code",
+                                "complexity_tier": "M",
+                                "had_historical_rework": False,
+                                "rework_kind": "none",
+                                "issue_title": "Test",
+                                "issue_body": "Test body",
+                                "test_cmd": [sys.executable, "-V"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = load_manifest(manifest_path)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            base_run = {
+                "run_id": "t1__gemini-neon__high__no_sdid",
+                "task_id": "t1",
+                "repo_alias": "repo_1",
+                "model": "gemini-neon",
+                "effort": "high",
+                "ablation_arm": "no_sdid",
+                "task_type": "pure_code",
+                "complexity_tier": "M",
+                "had_historical_rework": False,
+                "holdout_passed": True,
+                "first_pass_gates_passed": True,
+                "final_gates_passed": True,
+                "first_pass_violations": 0,
+                "send_back_count": 0,
+                "thrash_attempts": 0,
+                "is_underpowered": False,
+                "completeness_score": 1.0,
+                "solution_file_jaccard": 0.9,
+                "solution_file_recall": 0.9,
+                "total_tokens": 50000,
+                "total_turns": 10,
+                "total_elapsed_seconds": 120.0,
+            }
+            (out_dir / "runs.jsonl").write_text(json.dumps(base_run) + "\n", encoding="utf-8")
+            (out_dir / "telemetry_extra.jsonl").write_text(
+                json.dumps(
+                    {
+                        "run_id": "t1__gemini-neon__high__no_sdid",
+                        "bcu_5x_10pct": 222.5,
+                        "exploration_turns_before_first_edit": 6,
+                        "out_of_sandbox_read_count": 0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res = export_anonymized_bundle(
+                manifest,
+                out_dir=out_dir,
+                runs_out=root / "pub" / "runs.jsonl",
+                analysis_out=root / "pub" / "analysis.json",
+            )
+            self.assertEqual(res["runs_exported"], 1)
+            exported_row = json.loads((root / "pub" / "runs.jsonl").read_text(encoding="utf-8").strip())
+            self.assertEqual(exported_row["bcu_5x_10pct"], 222.5)
+            self.assertEqual(exported_row["exploration_turns_before_first_edit"], 6)
 
 
 if __name__ == "__main__":
