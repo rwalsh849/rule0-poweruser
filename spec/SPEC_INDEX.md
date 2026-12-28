@@ -55,3 +55,4 @@
 | `issue` | `rwalsh849/rule0-poweruser#1` | CAP-001, CAP-002, CAP-003, CAP-004, CAP-005, CAP-006 | DEC-001 |
 | `issue` | `rwalsh849/rule0-poweruser#28` | CAP-002, CAP-003 | - |
 | `issue` | `rwalsh849/rule0-poweruser#29` | CAP-003 | - |
+| `issue` | `rwalsh849/rule0-poweruser#32` | CAP-002 | - |

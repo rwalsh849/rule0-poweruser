@@ -167,6 +167,57 @@ class TestPrAreaLabelFallback(unittest.TestCase):
             )
         self.assertIn("--area", str(ctx2.exception))
 
+    def test_label_pr_honors_existing_canonical_area_labels_and_rejects_non_canonical_existing_labels(self) -> None:
+        cfg = _make_cfg()
+        tracker = _FakeTracker(
+            issues={
+                "101": {
+                    "number": 101,
+                    "title": "docs: update README",
+                    "body": "No referenced issue",
+                    "labels": [{"name": "area:auth"}, {"name": "documentation"}],
+                },
+                "102": {
+                    "number": 102,
+                    "title": "docs: update README with unknown area",
+                    "body": "No referenced issue",
+                    "labels": [{"name": "area:non-canonical"}, {"name": "bug"}],
+                },
+                "103": {
+                    "number": 103,
+                    "title": "feat: touch billing while already carrying area:auth",
+                    "body": "",
+                    "labels": [{"name": "area:auth"}],
+                },
+            },
+            pr_files={
+                101: ["README.md"],
+                102: ["README.md"],
+                103: ["src/billing/invoice.py"],
+            },
+        )
+
+        # 1. Existing canonical area:* label on an unmapped-files PR succeeds idempotently (no mutation)
+        res_existing = queue.label_pr("acme/demo", cfg, pr_number=101, tracker=tracker)  # type: ignore[arg-type]
+        self.assertEqual(res_existing["source"], "existing_pr_labels")
+        self.assertEqual(res_existing["areas"], ["area:auth"])
+        self.assertEqual(res_existing["added_labels"], [])
+        self.assertEqual(res_existing["labels"], ["area:auth", "documentation"])
+        self.assertEqual(tracker.updated, [])
+
+        # 2. Existing non-canonical / non-area labels still fail closed with WorkQueueError
+        with self.assertRaises(WorkQueueError) as ctx_bad:
+            queue.label_pr("acme/demo", cfg, pr_number=102, tracker=tracker)  # type: ignore[arg-type]
+        self.assertIn("--area", str(ctx_bad.exception))
+
+        # 3. Primary file-glob inference still unions newly touched subsystem onto existing PR labels
+        res_union = queue.label_pr("acme/demo", cfg, pr_number=103, tracker=tracker)  # type: ignore[arg-type]
+        self.assertEqual(res_union["source"], "file_globs")
+        self.assertEqual(res_union["areas"], ["area:billing"])
+        self.assertEqual(res_union["added_labels"], ["area:billing"])
+        self.assertEqual(res_union["labels"], ["area:auth", "area:billing"])
+        self.assertEqual(len(tracker.updated), 1)
+
 
 class TestTrainGuardCacheReuseAndAutoSelectTests(unittest.TestCase):
     """Tests for `#28` part 2: train reuses `rule0` tree-SHA guard cache + `--no-cache` + `--auto-select-tests`."""

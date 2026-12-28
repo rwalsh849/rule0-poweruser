@@ -543,15 +543,16 @@ def infer_pr_area_labels(
     pr_title: str = "",
     pr_body: str = "",
     areas: Sequence[str] = (),
+    existing_labels: Sequence[str] = (),
     github_repo: str = "",
     exclude_numbers: Sequence[int] = (),
     infer_from_paths_fn: Any,
     normalize_areas_fn: Any,
 ) -> Dict[str, Any]:
-    """Infer canonical `area:*` labels for a PR from explicit flags, file globs, or referenced issues/PRs.
+    """Infer canonical `area:*` labels for a PR from explicit flags, file globs, referenced issues/PRs, or existing PR labels.
 
-    Fails closed with `WorkQueueError` (and actionable `--area` guidance) when neither changed
-    file globs nor referenced issues/PRs yield any canonical `area:*` label.
+    Fails closed with `WorkQueueError` (and actionable `--area` guidance) when none of these
+    sources yields any canonical `area:*` label.
     """
     known_areas = set(cfg.queue.area_labels.keys())
     if areas:
@@ -609,10 +610,24 @@ def infer_pr_area_labels(
             "inherited_from": inherited_from,
         }
 
+    existing_clean = {str(lbl).strip() for lbl in existing_labels if str(lbl).strip()}
+    existing_canonical = (
+        (existing_clean & known_areas)
+        if known_areas
+        else {lbl for lbl in existing_clean if lbl.startswith("area:")}
+    )
+    if existing_canonical:
+        return {
+            "areas": sorted(existing_canonical),
+            "source": "existing_pr_labels",
+            "referenced_numbers": ref_nums,
+            "inherited_from": [],
+        }
+
     valid_hint = ", ".join(sorted(known_areas)) if known_areas else "<configured area:* labels>"
     raise WorkQueueError(
         "Fail-closed: unable to infer any canonical area:* label from changed file globs "
-        f"({len(files)} file(s)) or referenced issues/PRs ({ref_nums}); "
+        f"({len(files)} file(s)), referenced issues/PRs ({ref_nums}), or existing PR labels; "
         f"pass --area <label> explicitly (valid: {valid_hint})."
     )
 
@@ -656,6 +671,7 @@ def apply_pr_area_labels(
         pr_title=eff_title,
         pr_body=eff_body,
         areas=areas,
+        existing_labels=existing_labels,
         github_repo=github_repo,
         exclude_numbers=(pr_num,),
         infer_from_paths_fn=infer_from_paths_fn,
