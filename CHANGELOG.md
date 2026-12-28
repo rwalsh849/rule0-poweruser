@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.9 (2026-12-28)
+
+Drop-in patch release adding the 3-arm SDID causal ablation harness (`prose_design_doc_only`), anonymized 54-run empirical report, and `audit_repo_model_pins()` stale model-pin drift auditor (`#9`, PR #33), and honoring existing canonical `area:*` PR labels in `poweruser queue label-pr` before failing closed (`#32`, PR #34).
+
+### Added & Fixed
+- **3-Arm SDID Causal Ablation, 54-Run Empirical Report & Stale Model-Pin Drift Audit (`benchmarks/sdid_ablation.py`, `benchmarks/eval_effort_harness.py`, `benchmarks/grade_subagent_ablation.py`, `benchmarks/reports/sdid_ablation_v2_three_arm_*`, `poweruser/subagent_stats.py`, `standards/SUBAGENT_MODEL_ROUTING.md`, `adapters/antigravity/skills/start-sdlc-session/SKILL.md`, `spec/architecture/system_graph.json`, `spec/capabilities/{CAP-004,CAP-005}.md` — PR #33, closes #9):**
+  - Added the `prose_design_doc_only` control arm (`synthesize_prose_design_doc()`, `verify_prose_design_doc_only()`), multi-arm pairwise comparisons, and `benchmarks/grade_subagent_ablation.py` (with fail-closed transcript sandbox-isolation and corrupt-JSONL auditing).
+  - Published strictly anonymized 54-run (`18` matched triplets) 3-arm empirical results confirming mechanical SDID outperforms static monolithic `DESIGN.md` (`+16.3%` Jaccard, `+14.9%` Recall, `p = 0.0156`; `+62.0%` Jaccard and `3/3` vs `0/3` runtime boundary-schema parity on schema-contracted tasks).
+  - Added repo-confined, non-symlink `audit_repo_model_pins(repo_root)` (wired into `generate_report(..., repo_root=...)` and `poweruser subagent-report --repo-root .`) to flag lingering hardcoded `hydrogen`/`helium` model pins.
+- **Honor Existing Canonical `area:*` PR Labels in `label-pr` (`poweruser/_queue_lifecycle.py`, `poweruser/queue.py`, `spec/capabilities/CAP-002.md`, `tests/test_pr_area_fallback_train_cache_and_prune.py` — PR #34, closes #32):**
+  - Preserves explicit `--area`, file-glob matching, and referenced-issue inheritance as primary sources (still unioning newly touched subsystems), while succeeding idempotently (`source: "existing_pr_labels"`, `added_labels: []`) when unmapped-file PRs already carry canonical `area:*` labels. Non-canonical or empty labels still fail closed with `WorkQueueError`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.8` → `0.2.9`):** Zero breaking CLI, SQLite schema, or config changes.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.9" "rule0-sdid==0.13.3" "rule0-poweruser==0.2.9"`.
+
 ## 0.2.8 (2026-12-27)
 
 Drop-in patch release adding referenced issue/PR `area:*` label inheritance for `tests/**`-only PRs (`infer_pr_areas`, `poweruser queue label-pr`), integrating `poweruser train` with `rule0`'s fail-closed `HEAD^{tree}` guard pass cache and optional `--auto-select-tests` (`#28`), and adding `--prune` to `poweruser worktree` and `poweruser bootstrap` fetches alongside remote branch hygiene guidance (`#29`) (PR #30).
