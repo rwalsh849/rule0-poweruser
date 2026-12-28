@@ -14,11 +14,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sqlite3
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -233,13 +235,71 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _parse_iso_ts(raw: Any) -> float | None:
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp (`'T'`/`' '`, `'Z'`, explicit offset, or date-only) into UTC `datetime`."""
     if not raw or not isinstance(raw, str):
         return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(raw).timestamp()
+        dt = datetime.fromisoformat(text)
     except ValueError:
         return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _parse_iso_ts(raw: Any) -> float | None:
+    dt = _parse_iso_utc(raw)
+    return dt.timestamp() if dt is not None else None
+
+
+def _open_db_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open an existing SQLite telemetry DB strictly read-only, handling checkpointed WAL files safely.
+
+    On macOS, opening a cleanly checkpointed WAL-mode database via `?mode=ro` when no `-wal`/`-shm`
+    companion files exist can fail with `SQLITE_CANTOPEN (14)`. When that occurs and no non-empty
+    `-wal` sidecar is present, fall back to `?immutable=1` so read-only digests succeed without writes.
+    """
+    resolved = Path(db_path).expanduser().resolve()
+    if not resolved.is_file():
+        raise SubagentStatsError(f"Subagent telemetry DB does not exist: {resolved}")
+    base_uri = resolved.as_uri()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"{base_uri}?mode=ro", uri=True, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError as exc:
+        if conn is not None:
+            conn.close()
+        wal_path = resolved.with_name(resolved.name + "-wal")
+        has_live_wal = False
+        try:
+            has_live_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+        except OSError:
+            has_live_wal = False
+        if has_live_wal:
+            raise SubagentStatsError(
+                f"Unable to open WAL-active telemetry DB read-only ({resolved}): {exc}"
+            ) from exc
+        imm_conn: sqlite3.Connection | None = None
+        try:
+            imm_conn = sqlite3.connect(f"{base_uri}?immutable=1", uri=True, timeout=15.0)
+            imm_conn.row_factory = sqlite3.Row
+            imm_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return imm_conn
+        except sqlite3.Error as imm_exc:
+            if imm_conn is not None:
+                imm_conn.close()
+            raise SubagentStatsError(
+                f"Unable to open telemetry DB read-only ({resolved}): {imm_exc}"
+            ) from imm_exc
 
 
 def parse_model_family_and_effort(model_id: str | None) -> tuple[str, str]:
@@ -1129,6 +1189,249 @@ def audit_repo_model_pins(repo_root: Path) -> list[dict[str, Any]]:
     return findings
 
 
+def _resolve_window_cutoff(
+    *,
+    hours: float | None,
+    since: str | None,
+    now_utc: datetime | None = None,
+) -> tuple[datetime | None, dict[str, Any] | None]:
+    if hours is not None and since is not None:
+        raise SubagentStatsError("Cannot specify both --hours and --since; choose at most one.")
+    if hours is not None:
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours <= 0:
+            raise SubagentStatsError(f"--hours must be a finite positive number, got {hours!r}")
+        ref_now = (now_utc if now_utc is not None else datetime.now(UTC)).astimezone(UTC)
+        cutoff = ref_now - timedelta(hours=float(hours))
+        return cutoff, {"since_utc": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "hours": float(hours)}
+    if since is not None:
+        cutoff = _parse_iso_utc(since)
+        if cutoff is None:
+            raise SubagentStatsError(f"Invalid --since ISO-8601 timestamp: {since!r}")
+        return cutoff, {"since_utc": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "hours": None}
+    return None, None
+
+
+def _safe_int(row: Mapping[str, Any], key: str, default: int = 0) -> int:
+    val = row.get(key)
+    if val is None:
+        return default
+    return int(val)
+
+
+def _safe_float(row: Mapping[str, Any], key: str, default: float = 0.0) -> float:
+    val = row.get(key)
+    if val is None:
+        return default
+    return float(val)
+
+
+def _parse_json_str_list(raw: Any) -> list[str]:
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        sys.stderr.write(f"WARNING: ignoring malformed distinct_models_json payload ({exc})\n")
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(x) for x in parsed if isinstance(x, str) and x.strip()]
+
+
+def _build_anomalies_section(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    uw: float,
+    cw: float,
+    ow: float,
+    top_n: int,
+) -> dict[str, Any]:
+    repo_groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    me_groups: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    missing_repo = 0
+    missing_task_type = 0
+    friction_items: list[dict[str, Any]] = []
+    bcu_items: list[dict[str, Any]] = []
+    ctx_items: list[dict[str, Any]] = []
+    switched_items: list[dict[str, Any]] = []
+
+    for row in rows:
+        raw_repo = row.get("repo_alias")
+        repo_str = str(raw_repo).strip() if isinstance(raw_repo, str) else ""
+        if not repo_str:
+            missing_repo += 1
+            repo_key = "(missing)"
+        else:
+            repo_key = repo_str
+        repo_groups[repo_key].append(row)
+
+        raw_tt = row.get("task_type")
+        tt_str = str(raw_tt).strip() if isinstance(raw_tt, str) else ""
+        if not tt_str:
+            missing_task_type += 1
+
+        mf = str(row.get("model_family") or "unknown")
+        et = str(row.get("effort_tier") or "unknown")
+        me_groups[(mf, et)].append(row)
+
+        hook_denies = _safe_int(row, "hook_deny_count")
+        ctx_injects = _safe_int(row, "context_inject_count")
+        failed_cmds = _safe_int(row, "failed_command_count")
+        tool_errs = _safe_int(row, "tool_error_count")
+        total_friction = hook_denies + ctx_injects + failed_cmds + tool_errs
+        cid = str(row.get("conversation_id") or "")
+        started = row.get("started_at_utc")
+        role_val = row.get("role")
+        bcu_val = _safe_float(row, "bcu_5x_10pct")
+        peak_ctx = _safe_int(row, "peak_context_tokens")
+        turns = _safe_int(row, "llm_turns")
+        hit_rate = _safe_float(row, "cache_hit_rate")
+
+        if total_friction > 0:
+            friction_items.append(
+                {
+                    "conversation_id": cid,
+                    "started_at_utc": started,
+                    "repo_alias": repo_str or None,
+                    "role": role_val,
+                    "task_type": tt_str or None,
+                    "model_family": mf,
+                    "effort_tier": et,
+                    "hook_deny_count": hook_denies,
+                    "context_inject_count": ctx_injects,
+                    "failed_command_count": failed_cmds,
+                    "tool_error_count": tool_errs,
+                    "total_friction": total_friction,
+                }
+            )
+
+        bcu_items.append(
+            {
+                "conversation_id": cid,
+                "started_at_utc": started,
+                "repo_alias": repo_str or None,
+                "role": role_val,
+                "task_type": tt_str or None,
+                "model_family": mf,
+                "effort_tier": et,
+                "bcu_5x_10pct": round(bcu_val, 1),
+                "llm_turns": turns,
+                "peak_context_tokens": peak_ctx,
+                "cache_hit_rate": round(hit_rate, 4),
+            }
+        )
+        ctx_items.append(
+            {
+                "conversation_id": cid,
+                "started_at_utc": started,
+                "repo_alias": repo_str or None,
+                "role": role_val,
+                "task_type": tt_str or None,
+                "model_family": mf,
+                "effort_tier": et,
+                "peak_context_tokens": peak_ctx,
+                "bcu_5x_10pct": round(bcu_val, 1),
+                "llm_turns": turns,
+            }
+        )
+        if _safe_int(row, "model_switched") == 1:
+            switched_items.append(
+                {
+                    "conversation_id": cid,
+                    "started_at_utc": started,
+                    "repo_alias": repo_str or None,
+                    "role": role_val,
+                    "task_type": tt_str or None,
+                    "model_family": mf,
+                    "effort_tier": et,
+                    "distinct_models": _parse_json_str_list(row.get("distinct_models_json")),
+                    "bcu_5x_10pct": round(bcu_val, 1),
+                }
+            )
+
+    by_repo: list[dict[str, Any]] = []
+    for repo_key, grp in sorted(repo_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        n = len(grp)
+        tot_in = sum(_safe_int(r, "total_input_tokens") for r in grp)
+        tot_ca = sum(_safe_int(r, "cache_read_tokens") for r in grp)
+        bcus = [
+            (_safe_int(r, "input_tokens_uncached") * uw + _safe_int(r, "cache_read_tokens") * cw + _safe_int(r, "output_tokens") * ow)
+            / 1000.0
+            for r in grp
+        ]
+        wipes = sum(_safe_int(r, "cold_cache_wipes_after_5m") for r in grp)
+        gaps = sum(_safe_int(r, "idle_gaps_ge_5m_count") for r in grp)
+        by_repo.append(
+            {
+                "repo_alias": repo_key,
+                "sessions": n,
+                "llm_turns": sum(_safe_int(r, "llm_turns") for r in grp),
+                "total_bcu": round(sum(bcus), 1),
+                "mean_bcu": round(sum(bcus) / n, 1),
+                "cache_hit_pct": round(100.0 * tot_ca / tot_in, 2) if tot_in > 0 else 0.0,
+                "cold_wipes_5m": wipes,
+                "idle_gaps_5m": gaps,
+                "wipe_rate_5m_pct": round(100.0 * wipes / gaps, 1) if gaps > 0 else None,
+                "failed_commands": sum(_safe_int(r, "failed_command_count") for r in grp),
+                "tool_errors": sum(_safe_int(r, "tool_error_count") for r in grp),
+                "hook_denies": sum(_safe_int(r, "hook_deny_count") for r in grp),
+                "context_injects": sum(_safe_int(r, "context_inject_count") for r in grp),
+            }
+        )
+
+    by_me: list[dict[str, Any]] = []
+    for (mf, et), grp in sorted(me_groups.items(), key=lambda kv: (-len(kv[1]), kv[0][0], kv[0][1])):
+        n = len(grp)
+        tot_in = sum(_safe_int(r, "total_input_tokens") for r in grp)
+        tot_ca = sum(_safe_int(r, "cache_read_tokens") for r in grp)
+        bcus = [
+            (_safe_int(r, "input_tokens_uncached") * uw + _safe_int(r, "cache_read_tokens") * cw + _safe_int(r, "output_tokens") * ow)
+            / 1000.0
+            for r in grp
+        ]
+        wipes = sum(_safe_int(r, "cold_cache_wipes_after_5m") for r in grp)
+        gaps = sum(_safe_int(r, "idle_gaps_ge_5m_count") for r in grp)
+        by_me.append(
+            {
+                "model_family": mf,
+                "effort_tier": et,
+                "sessions": n,
+                "mean_bcu": round(sum(bcus) / n, 1),
+                "cache_hit_pct": round(100.0 * tot_ca / tot_in, 2) if tot_in > 0 else 0.0,
+                "cold_wipes_5m": wipes,
+                "idle_gaps_5m": gaps,
+                "wipe_rate_5m_pct": round(100.0 * wipes / gaps, 1) if gaps > 0 else None,
+            }
+        )
+
+    friction_items.sort(
+        key=lambda x: (-x["total_friction"], -x["hook_deny_count"], -x["failed_command_count"], x["conversation_id"])
+    )
+    bcu_items.sort(key=lambda x: (-x["bcu_5x_10pct"], x["conversation_id"]))
+    ctx_items.sort(key=lambda x: (-x["peak_context_tokens"], x["conversation_id"]))
+    switched_items.sort(
+        key=lambda x: (_parse_iso_ts(x["started_at_utc"]) or 0.0, x["conversation_id"]),
+        reverse=True,
+    )
+
+    total_n = len(rows)
+    return {
+        "by_repo": by_repo,
+        "by_model_effort": by_me,
+        "top_friction_sessions": friction_items[:top_n],
+        "top_bcu_outliers": bcu_items[:top_n],
+        "top_peak_context_outliers": ctx_items[:top_n],
+        "model_switched_sessions": switched_items,
+        "metadata_health": {
+            "total_sessions": total_n,
+            "missing_repo_alias": missing_repo,
+            "missing_task_type": missing_task_type,
+            "missing_repo_alias_pct": round(100.0 * missing_repo / total_n, 1) if total_n > 0 else 0.0,
+            "missing_task_type_pct": round(100.0 * missing_task_type / total_n, 1) if total_n > 0 else 0.0,
+        },
+    }
+
+
 def generate_report(
     db_path: Path,
     *,
@@ -1137,123 +1440,301 @@ def generate_report(
     output_weight: float | None = None,
     source_kind: str | None = None,
     repo_root: Path | None = None,
+    hours: float | None = None,
+    since: str | None = None,
+    include_anomalies: bool = False,
+    top_n: int = 10,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Compute live Pareto, token/cache, and idle-gap survival summaries directly from SQLite."""
-    conn = open_db(db_path)
+    """Compute live Pareto, token/cache, idle-gap survival, and optional anomaly summaries read-only from SQLite."""
+    if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1:
+        raise SubagentStatsError(f"--top-n must be a positive integer, got {top_n!r}")
+    cutoff_utc, window_meta = _resolve_window_cutoff(hours=hours, since=since, now_utc=now_utc)
+
+    conn = _open_db_readonly(db_path)
     try:
         if cache_weight is not None or output_weight is not None:
             cw = 0.10 if cache_weight is None else float(cache_weight)
             ow = 5.0 if output_weight is None else float(output_weight)
+            if not math.isfinite(cw) or cw < 0 or not math.isfinite(ow) or ow < 0:
+                raise SubagentStatsError(f"Invalid custom weights: cache_weight={cw!r}, output_weight={ow!r}")
             uw = 1.0
             prof_label = f"custom(in={uw},cache={cw},out={ow})"
         else:
-            row = conn.execute(
-                "SELECT * FROM pricing_profiles WHERE profile_id = ?",
-                (pricing_profile,),
-            ).fetchone()
-            if row is None:
-                raise SubagentStatsError(f"Unknown pricing_profile {pricing_profile!r}")
-            uw = float(row["uncached_input_weight"])
-            cw = float(row["cache_read_weight"])
-            ow = float(row["output_weight"])
-            prof_label = str(row["profile_id"])
+            row = None
+            has_profiles_table = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pricing_profiles'"
+                ).fetchone()
+                is not None
+            )
+            if has_profiles_table:
+                row = conn.execute(
+                    "SELECT * FROM pricing_profiles WHERE profile_id = ?",
+                    (pricing_profile,),
+                ).fetchone()
+            if row is not None:
+                uw = float(row["uncached_input_weight"])
+                cw = float(row["cache_read_weight"])
+                ow = float(row["output_weight"])
+                prof_label = str(row["profile_id"])
+            else:
+                default_map = {p[0]: p for p in DEFAULT_PRICING_PROFILES}
+                if pricing_profile not in default_map:
+                    raise SubagentStatsError(f"Unknown pricing_profile {pricing_profile!r}")
+                _, _, _, uw, cw, ow = default_map[pricing_profile]
+                prof_label = pricing_profile
 
-        where_sql = "WHERE source_kind = ?" if source_kind else ""
-        params: list[Any] = [source_kind] if source_kind else []
+        if source_kind:
+            raw_rows = conn.execute(
+                "SELECT * FROM subagent_sessions WHERE source_kind = ?",
+                (source_kind,),
+            ).fetchall()
+        else:
+            raw_rows = conn.execute("SELECT * FROM subagent_sessions").fetchall()
 
-        totals_row = conn.execute(
-            f"""
-            SELECT
-                COUNT(*) AS total_sessions,
-                COALESCE(SUM(llm_turns), 0) AS total_turns,
-                COALESCE(SUM(input_tokens_uncached), 0) AS total_uncached_in,
-                COALESCE(SUM(cache_read_tokens), 0) AS total_cache_read,
-                COALESCE(SUM(total_input_tokens), 0) AS total_input,
-                COALESCE(SUM(output_tokens), 0) AS total_output
-            FROM subagent_sessions
-            {where_sql}
-            """,
-            params,
-        ).fetchone()
+        filtered: list[dict[str, Any]] = []
+        for r in raw_rows:
+            d = dict(r)
+            if cutoff_utc is not None:
+                row_dt = _parse_iso_utc(d.get("started_at_utc"))
+                if row_dt is None or row_dt < cutoff_utc:
+                    continue
+            filtered.append(d)
 
-        model_rows = conn.execute(
-            f"""
-            SELECT
-                model_family,
-                effort_tier,
-                COUNT(*) AS n,
-                ROUND(AVG(llm_turns), 1) AS mean_turns,
-                ROUND(AVG(input_tokens_uncached) / 1000.0, 1) AS mean_uncached_k,
-                ROUND(AVG(cache_read_tokens) / 1000.0, 1) AS mean_cache_k,
-                ROUND(100.0 * SUM(cache_read_tokens) / NULLIF(SUM(total_input_tokens), 0), 2) AS cache_hit_pct,
-                ROUND(AVG(output_tokens) / 1000.0, 1) AS mean_output_k,
-                ROUND(AVG(peak_context_tokens) / 1000.0, 1) AS mean_peak_ctx_k,
-                ROUND(AVG(active_seconds), 0) AS mean_active_sec,
-                ROUND(AVG((input_tokens_uncached * ? + cache_read_tokens * ? + output_tokens * ?) / 1000.0), 1) AS mean_bcu,
-                ROUND(100.0 * AVG(first_pass_gates_passed), 1) AS first_pass_green_pct,
-                ROUND(100.0 * AVG(holdout_passed), 1) AS holdout_pass_pct,
-                ROUND(AVG(completeness_score), 3) AS mean_completeness,
-                SUM(CASE WHEN final_gates_passed = 0 THEN 1 ELSE 0 END) AS gate_exhaustions,
-                SUM(cold_cache_wipes_after_5m) AS cold_wipes_5m,
-                SUM(idle_gaps_ge_5m_count) AS idle_gaps_5m,
-                ROUND(AVG(failed_command_count), 1) AS mean_failed_cmds,
-                ROUND(AVG(hook_deny_count), 2) AS mean_hook_denies,
-                ROUND(AVG(context_inject_count), 2) AS mean_context_injects,
-                ROUND(AVG(followup_message_count), 1) AS mean_followups
-            FROM subagent_sessions
-            {where_sql}
-            GROUP BY model_family, effort_tier
-            ORDER BY mean_bcu ASC
-            """,
-            [uw, cw, ow, *params],
-        ).fetchall()
+        total_sessions = len(filtered)
+        total_turns = sum(_safe_int(r, "llm_turns") for r in filtered)
+        total_unc = sum(_safe_int(r, "input_tokens_uncached") for r in filtered)
+        total_ca = sum(_safe_int(r, "cache_read_tokens") for r in filtered)
+        total_in = sum(_safe_int(r, "total_input_tokens") for r in filtered)
+        total_out = sum(_safe_int(r, "output_tokens") for r in filtered)
 
-        total_in = int(totals_row["total_input"])
-        total_ca = int(totals_row["total_cache_read"])
+        grouped: dict[tuple[str | None, str | None], list[dict[str, Any]]] = defaultdict(list)
+        for r in filtered:
+            grouped[(r.get("model_family"), r.get("effort_tier"))].append(r)
+
+        def _mean_non_null(items: Sequence[Mapping[str, Any]], key: str) -> float | None:
+            vals = [float(r[key]) for r in items if r.get(key) is not None]
+            return (sum(vals) / len(vals)) if vals else None
+
+        by_model_effort: list[dict[str, Any]] = []
+        for (mf, et), grp in grouped.items():
+            n = len(grp)
+            g_in = sum(_safe_int(r, "total_input_tokens") for r in grp)
+            g_ca = sum(_safe_int(r, "cache_read_tokens") for r in grp)
+            g_active = _mean_non_null(grp, "active_seconds")
+            g_fp = _mean_non_null(grp, "first_pass_gates_passed")
+            g_ho = _mean_non_null(grp, "holdout_passed")
+            g_comp = _mean_non_null(grp, "completeness_score")
+            mean_bcu = sum(
+                (_safe_int(r, "input_tokens_uncached") * uw + _safe_int(r, "cache_read_tokens") * cw + _safe_int(r, "output_tokens") * ow)
+                / 1000.0
+                for r in grp
+            ) / n
+            wipes = sum(_safe_int(r, "cold_cache_wipes_after_5m") for r in grp)
+            gaps = sum(_safe_int(r, "idle_gaps_ge_5m_count") for r in grp)
+            by_model_effort.append(
+                {
+                    "model_family": mf,
+                    "effort_tier": et,
+                    "n": n,
+                    "mean_turns": round(sum(_safe_int(r, "llm_turns") for r in grp) / n, 1),
+                    "mean_uncached_k": round(sum(_safe_int(r, "input_tokens_uncached") for r in grp) / (n * 1000.0), 1),
+                    "mean_cache_k": round(sum(_safe_int(r, "cache_read_tokens") for r in grp) / (n * 1000.0), 1),
+                    "cache_hit_pct": round(100.0 * g_ca / g_in, 2) if g_in > 0 else 0.0,
+                    "mean_output_k": round(sum(_safe_int(r, "output_tokens") for r in grp) / (n * 1000.0), 1),
+                    "mean_peak_ctx_k": round(sum(_safe_int(r, "peak_context_tokens") for r in grp) / (n * 1000.0), 1),
+                    "mean_active_sec": round(g_active, 0) if g_active is not None else None,
+                    "mean_bcu": round(mean_bcu, 1),
+                    "first_pass_green_pct": round(100.0 * g_fp, 1) if g_fp is not None else None,
+                    "holdout_pass_pct": round(100.0 * g_ho, 1) if g_ho is not None else None,
+                    "mean_completeness": round(g_comp, 3) if g_comp is not None else None,
+                    "gate_exhaustions": sum(1 for r in grp if r.get("final_gates_passed") == 0),
+                    "cold_wipes_5m": wipes,
+                    "idle_gaps_5m": gaps,
+                    "wipe_rate_5m_pct": round(100.0 * wipes / gaps, 1) if gaps > 0 else None,
+                    "mean_failed_cmds": round(sum(_safe_int(r, "failed_command_count") for r in grp) / n, 1),
+                    "mean_hook_denies": round(sum(_safe_int(r, "hook_deny_count") for r in grp) / n, 2),
+                    "mean_context_injects": round(sum(_safe_int(r, "context_inject_count") for r in grp) / n, 2),
+                    "mean_followups": round(sum(_safe_int(r, "followup_message_count") for r in grp) / n, 1),
+                }
+            )
+        by_model_effort.sort(key=lambda r: (r["mean_bcu"], str(r["model_family"] or ""), str(r["effort_tier"] or "")))
+
         stale_pins = audit_repo_model_pins(repo_root) if repo_root is not None else []
-        return {
+        result: dict[str, Any] = {
             "pricing_profile": prof_label,
             "weights": {"uncached_input": uw, "cache_read": cw, "output": ow},
+            "window": window_meta,
             "totals": {
-                "sessions": int(totals_row["total_sessions"]),
-                "llm_turns": int(totals_row["total_turns"]),
-                "uncached_input_tokens": int(totals_row["total_uncached_in"]),
+                "sessions": total_sessions,
+                "llm_turns": total_turns,
+                "uncached_input_tokens": total_unc,
                 "cache_read_tokens": total_ca,
-                "output_tokens": int(totals_row["total_output"]),
+                "output_tokens": total_out,
                 "overall_cache_hit_pct": round(100.0 * total_ca / total_in, 2) if total_in > 0 else 0.0,
             },
-            "by_model_effort": [dict(r) for r in model_rows],
+            "by_model_effort": by_model_effort,
             "stale_model_pins": stale_pins,
         }
+        if include_anomalies:
+            result["anomalies"] = _build_anomalies_section(filtered, uw=uw, cw=cw, ow=ow, top_n=top_n)
+        return result
     finally:
         conn.close()
 
 
 def render_report_markdown(report: Mapping[str, Any]) -> str:
-    """Render `generate_report()` output as a clean Markdown table."""
+    """Render `generate_report()` output as a clean Markdown table (including optional anomaly digest)."""
     t = report["totals"]
     lines = [
         f"# Subagent Telemetry & Cost-Efficiency Report (`{report['pricing_profile']}`)",
         "",
-        (
-            f"- **Totals:** `{t['sessions']}` sessions | `{t['llm_turns']:,}` turns | "
-            f"`{t['uncached_input_tokens'] / 1e6:.2f}M` uncached in | "
-            f"`{t['cache_read_tokens'] / 1e6:.2f}M` cache read (`{t['overall_cache_hit_pct']:.2f}%` hit) | "
-            f"`{t['output_tokens'] / 1e6:.2f}M` output"
-        ),
-        "",
-        "| Model | Effort | N | Mean BCU | Output | Peak Ctx | Cache Hit | `>=5m` Wipes | 1st-Pass Green | Holdout | Completeness | Exhausted |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    win = report.get("window")
+    if isinstance(win, Mapping) and win.get("since_utc"):
+        hrs_note = f" (last `{win['hours']:g}h`)" if win.get("hours") is not None else ""
+        lines.append(f"- **Window:** `started_at_utc >= {win['since_utc']}`{hrs_note}")
+    lines.extend(
+        [
+            (
+                f"- **Totals:** `{t['sessions']}` sessions | `{t['llm_turns']:,}` turns | "
+                f"`{t['uncached_input_tokens'] / 1e6:.2f}M` uncached in | "
+                f"`{t['cache_read_tokens'] / 1e6:.2f}M` cache read (`{t['overall_cache_hit_pct']:.2f}%` hit) | "
+                f"`{t['output_tokens'] / 1e6:.2f}M` output"
+            ),
+            "",
+            "| Model | Effort | N | Mean BCU | Output | Peak Ctx | Cache Hit | `>=5m` Wipes | 1st-Pass Green | Holdout | Completeness | Exhausted |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for r in report["by_model_effort"]:
         fp = f"{r['first_pass_green_pct']:.1f}%" if r["first_pass_green_pct"] is not None else "n/a"
         ho = f"{r['holdout_pass_pct']:.1f}%" if r["holdout_pass_pct"] is not None else "n/a"
         comp = f"{r['mean_completeness']:.3f}" if r["mean_completeness"] is not None else "n/a"
+        ch = f"{r['cache_hit_pct']:.1f}%" if r.get("cache_hit_pct") is not None else "0.0%"
+        wipe_pct = f" ({r['wipe_rate_5m_pct']:.1f}%)" if r.get("wipe_rate_5m_pct") is not None else ""
         lines.append(
             f"| `{r['model_family']}` | `{r['effort_tier']}` | {r['n']} | {r['mean_bcu']:.1f}k | "
-            f"{r['mean_output_k']:.1f}k | {r['mean_peak_ctx_k']:.1f}k | {r['cache_hit_pct']:.1f}% | "
-            f"{r['cold_wipes_5m']}/{r['idle_gaps_5m']} | {fp} | {ho} | {comp} | {r['gate_exhaustions']} |"
+            f"{r['mean_output_k']:.1f}k | {r['mean_peak_ctx_k']:.1f}k | {ch} | "
+            f"{r['cold_wipes_5m']}/{r['idle_gaps_5m']}{wipe_pct} | {fp} | {ho} | {comp} | {r['gate_exhaustions']} |"
         )
+
+    anomalies = report.get("anomalies")
+    if isinstance(anomalies, Mapping):
+        mh = anomalies.get("metadata_health") or {}
+        lines.extend(
+            [
+                "",
+                "## Window Activity by Repo",
+                "",
+                "| Repo | N | Turns | Mean BCU | Cache Hit | `>=5m` Wipes | Failed Cmds | Tool Errs | Hook Denies | Ctx Injects |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for rr in anomalies.get("by_repo") or ():
+            wp = f" ({rr['wipe_rate_5m_pct']:.1f}%)" if rr.get("wipe_rate_5m_pct") is not None else ""
+            lines.append(
+                f"| `{rr['repo_alias']}` | {rr['sessions']} | {rr['llm_turns']} | {rr['mean_bcu']:.1f}k | "
+                f"{rr['cache_hit_pct']:.1f}% | {rr['cold_wipes_5m']}/{rr['idle_gaps_5m']}{wp} | "
+                f"{rr['failed_commands']} | {rr['tool_errors']} | {rr['hook_denies']} | {rr['context_injects']} |"
+            )
+
+        lines.extend(
+            [
+                "",
+                "## Top Error & Friction Sessions",
+                "",
+            ]
+        )
+        frics = anomalies.get("top_friction_sessions") or []
+        if frics:
+            lines.extend(
+                [
+                    "| Session | Repo | Model/Effort | Hook Denies | Ctx Injects | Failed Cmds | Tool Errs | Total |",
+                    "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for item in frics:
+                lines.append(
+                    f"| `{item['conversation_id'][:12]}` | `{item['repo_alias'] or '(missing)'}` | "
+                    f"`{item['model_family']}:{item['effort_tier']}` | {item['hook_deny_count']} | "
+                    f"{item['context_inject_count']} | {item['failed_command_count']} | "
+                    f"{item['tool_error_count']} | {item['total_friction']} |"
+                )
+        else:
+            lines.append("- None")
+
+        lines.extend(["", "## Top BCU (`5x/10%`) Outliers", ""])
+        bcu_out = anomalies.get("top_bcu_outliers") or []
+        if bcu_out:
+            lines.extend(
+                [
+                    "| Session | Repo | Model/Effort | BCU (`5x/10%`) | Turns | Peak Ctx |",
+                    "| :--- | :--- | :--- | ---: | ---: | ---: |",
+                ]
+            )
+            for item in bcu_out:
+                lines.append(
+                    f"| `{item['conversation_id'][:12]}` | `{item['repo_alias'] or '(missing)'}` | "
+                    f"`{item['model_family']}:{item['effort_tier']}` | {item['bcu_5x_10pct']:.1f}k | "
+                    f"{item['llm_turns']} | {item['peak_context_tokens'] / 1000.0:.1f}k |"
+                )
+        else:
+            lines.append("- None")
+
+        lines.extend(["", "## Top Peak-Context Outliers", ""])
+        ctx_out = anomalies.get("top_peak_context_outliers") or []
+        if ctx_out:
+            lines.extend(
+                [
+                    "| Session | Repo | Model/Effort | Peak Ctx | BCU (`5x/10%`) | Turns |",
+                    "| :--- | :--- | :--- | ---: | ---: | ---: |",
+                ]
+            )
+            for item in ctx_out:
+                lines.append(
+                    f"| `{item['conversation_id'][:12]}` | `{item['repo_alias'] or '(missing)'}` | "
+                    f"`{item['model_family']}:{item['effort_tier']}` | {item['peak_context_tokens'] / 1000.0:.1f}k | "
+                    f"{item['bcu_5x_10pct']:.1f}k | {item['llm_turns']} |"
+                )
+        else:
+            lines.append("- None")
+
+        lines.extend(["", "## Model-Switched Sessions", ""])
+        switched = anomalies.get("model_switched_sessions") or []
+        if switched:
+            lines.extend(
+                [
+                    "| Session | Repo | Models | BCU (`5x/10%`) |",
+                    "| :--- | :--- | :--- | ---: |",
+                ]
+            )
+            for item in switched:
+                mods = ", ".join(item.get("distinct_models") or ()) or "-"
+                lines.append(
+                    f"| `{item['conversation_id'][:12]}` | `{item['repo_alias'] or '(missing)'}` | "
+                    f"`{mods}` | {item['bcu_5x_10pct']:.1f}k |"
+                )
+        else:
+            lines.append("- None")
+
+        lines.extend(
+            [
+                "",
+                "## Metadata Health",
+                "",
+                (
+                    f"- Missing `repo_alias`: `{mh.get('missing_repo_alias', 0)}/{mh.get('total_sessions', 0)}` "
+                    f"(`{mh.get('missing_repo_alias_pct', 0.0):.1f}%`)"
+                ),
+                (
+                    f"- Missing `task_type`: `{mh.get('missing_task_type', 0)}/{mh.get('total_sessions', 0)}` "
+                    f"(`{mh.get('missing_task_type_pct', 0.0):.1f}%`)"
+                ),
+            ]
+        )
+
     stale_pins = report.get("stale_model_pins") or []
     if stale_pins:
         lines.extend(
@@ -1462,6 +1943,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rep.add_argument("--cache-weight", type=float, default=None)
     p_rep.add_argument("--output-weight", type=float, default=None)
     p_rep.add_argument("--source-kind", default=None)
+    p_rep.add_argument("--hours", type=float, default=None, help="Filter to sessions started within the last N hours (UTC)")
+    p_rep.add_argument("--since", default=None, help="Filter to sessions started at or after ISO-8601 UTC timestamp")
+    p_rep.add_argument(
+        "--anomalies",
+        action="store_true",
+        help="Include structured anomaly digest (by-repo activity, >=5m wipe rates, friction/BCU/context outliers, model switches, metadata health)",
+    )
+    p_rep.add_argument("--top-n", type=int, default=10, help="Max outlier rows per anomaly table (default: 10)")
     p_rep.add_argument("--json", action="store_true")
 
     p_rt = sub.add_parser("route", help="Calculate recommended subagent model & effort")
@@ -1501,14 +1990,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.cmd == "report":
-        rep = generate_report(
-            db_path,
-            pricing_profile=args.pricing_profile,
-            cache_weight=args.cache_weight,
-            output_weight=args.output_weight,
-            source_kind=args.source_kind,
-            repo_root=args.repo_root,
-        )
+        try:
+            rep = generate_report(
+                db_path,
+                pricing_profile=args.pricing_profile,
+                cache_weight=args.cache_weight,
+                output_weight=args.output_weight,
+                source_kind=args.source_kind,
+                repo_root=args.repo_root,
+                hours=args.hours,
+                since=args.since,
+                include_anomalies=bool(args.anomalies),
+                top_n=args.top_n,
+            )
+        except SubagentStatsError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(rep, indent=2))
         else:
