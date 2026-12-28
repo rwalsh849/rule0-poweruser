@@ -1362,15 +1362,107 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
                 self.assertEqual(parsed_cli["totals"]["sessions"], 3)
                 self.assertIn("anomalies", parsed_cli)
 
-                # Fail-closed invalid flags
+                # Fail-closed invalid flags, extreme overflow values, and empty window rendering
+                empty_rep = generate_report(
+                    db_path,
+                    since="2026-12-29T00:00:00Z",
+                    include_anomalies=True,
+                )
+                self.assertEqual(empty_rep["totals"]["sessions"], 0)
+                self.assertEqual(empty_rep["anomalies"]["metadata_health"]["total_sessions"], 0)
+                empty_md = render_report_markdown(empty_rep)
+                self.assertIn("- None", empty_md)
+
                 with self.assertRaises(SubagentStatsError):
                     generate_report(db_path, hours=24, since="2026-12-27T00:00:00Z")
                 with self.assertRaises(SubagentStatsError):
                     generate_report(db_path, hours=-1)
                 with self.assertRaises(SubagentStatsError):
+                    generate_report(db_path, hours=1e9)
+                with self.assertRaises(SubagentStatsError):
                     generate_report(db_path, since="not-a-timestamp")
                 with self.assertRaises(SubagentStatsError):
+                    generate_report(db_path, since="9999-12-31T23:59:59-05:00")
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(db_path, top_n=0)
+                with self.assertRaises(SubagentStatsError):
                     generate_report(root / "missing.sqlite")
+
+                # CLI returns exit code 2 cleanly on invalid/overflow flags, corrupt DB, and missing-table DB
+                self.assertEqual(cli_main(["subagent-report", "--db-path", str(db_path), "--hours", "1e9"]), 2)
+                self.assertEqual(cli_main(["subagent-report", "--db-path", str(db_path), "--hours", "24", "--since", "2026-12-27T00:00:00Z"]), 2)
+
+                corrupt_db = root / "corrupt.sqlite"
+                corrupt_db.write_text("not a sqlite database", encoding="utf-8")
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(corrupt_db)
+                self.assertEqual(cli_main(["subagent-report", "--db-path", str(corrupt_db)]), 2)
+
+                empty_db = root / "empty.sqlite"
+                sqlite3.connect(str(empty_db)).close()
+                with self.assertRaises(SubagentStatsError):
+                    generate_report(empty_db)
+                self.assertEqual(cli_main(["subagent-report", "--db-path", str(empty_db)]), 2)
+
+                # Legacy DB lacking pricing_profiles and migrated quality columns still generates --anomalies read-only
+                legacy_ro = root / "legacy_ro.sqlite"
+                lconn = sqlite3.connect(str(legacy_ro))
+                try:
+                    lconn.execute(
+                        """
+                        CREATE TABLE subagent_sessions (
+                            conversation_id TEXT PRIMARY KEY,
+                            source_kind TEXT NOT NULL,
+                            repo_alias TEXT,
+                            task_type TEXT,
+                            model_family TEXT,
+                            effort_tier TEXT,
+                            started_at_utc TEXT,
+                            llm_turns INTEGER NOT NULL,
+                            input_tokens_uncached INTEGER NOT NULL,
+                            cache_read_tokens INTEGER NOT NULL,
+                            total_input_tokens INTEGER NOT NULL,
+                            output_tokens INTEGER NOT NULL,
+                            cache_hit_rate REAL NOT NULL,
+                            peak_context_tokens INTEGER NOT NULL,
+                            bcu_5x_10pct REAL NOT NULL
+                        )
+                        """
+                    )
+                    lconn.execute(
+                        """
+                        INSERT INTO subagent_sessions VALUES (
+                            'leg00001-0000-0000-0000-000000000001', 'live_sync', 'legacy_repo',
+                            'general_subagent', 'gemini-neon', 'medium', '2026-12-27T12:00:00Z',
+                            5, 10000, 20000, 30000, 500, 0.6667, 25000, 14.5
+                        )
+                        """
+                    )
+                    lconn.commit()
+                finally:
+                    lconn.close()
+                leg_rep = generate_report(legacy_ro, since="2026-12-27T00:00:00Z", include_anomalies=True)
+                self.assertEqual(leg_rep["totals"]["sessions"], 1)
+                self.assertEqual(leg_rep["anomalies"]["by_repo"][0]["repo_alias"], "legacy_repo")
+
+                # Live non-empty -wal sidecar in read-only dir MUST fail closed (never silently use ?immutable=1)
+                if os.name != "nt":
+                    wal_ro_dir = root / "wal_live_ro_dir"
+                    wal_ro_dir.mkdir(parents=True)
+                    wal_db = wal_ro_dir / "active_wal.sqlite"
+                    open_db(wal_db).close()
+                    wal_sidecar = wal_ro_dir / "active_wal.sqlite-wal"
+                    wal_sidecar.write_bytes(b"WAL-UNCOMMITTED-FRAMES")
+                    os.chmod(wal_db, 0o444)
+                    os.chmod(wal_sidecar, 0o444)
+                    os.chmod(wal_ro_dir, 0o555)
+                    try:
+                        with self.assertRaises(SubagentStatsError):
+                            generate_report(wal_db)
+                    finally:
+                        os.chmod(wal_ro_dir, 0o755)
+                        os.chmod(wal_db, 0o644)
+                        os.chmod(wal_sidecar, 0o644)
             finally:
                 if os.name != "nt":
                     os.chmod(db_dir, 0o755)

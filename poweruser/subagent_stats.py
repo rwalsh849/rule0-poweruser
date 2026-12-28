@@ -246,11 +246,11 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
         text = text[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(text)
-    except ValueError:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
 
 
 def _parse_iso_ts(raw: Any) -> float | None:
@@ -258,12 +258,42 @@ def _parse_iso_ts(raw: Any) -> float | None:
     return dt.timestamp() if dt is not None else None
 
 
+_IMMUTABLE_FALLBACK_SQLITE_CODES: frozenset[int] = frozenset(
+    {
+        code
+        for code in (
+            getattr(sqlite3, "SQLITE_CANTOPEN", None),
+            getattr(sqlite3, "SQLITE_READONLY", None),
+        )
+        if isinstance(code, int)
+    }
+)
+
+
+def _has_live_journal_sidecar(resolved: Path) -> bool:
+    """Return True if a non-empty `-wal` or `-journal` sidecar exists; fail closed on non-ENOENT OSError."""
+    for suffix in ("-wal", "-journal"):
+        sidecar = resolved.with_name(resolved.name + suffix)
+        try:
+            st = sidecar.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise SubagentStatsError(
+                f"Cannot verify journal sidecar {sidecar} for read-only fallback: {exc}"
+            ) from exc
+        if st.st_size > 0:
+            return True
+    return False
+
+
 def _open_db_readonly(db_path: Path) -> sqlite3.Connection:
     """Open an existing SQLite telemetry DB strictly read-only, handling checkpointed WAL files safely.
 
     On macOS, opening a cleanly checkpointed WAL-mode database via `?mode=ro` when no `-wal`/`-shm`
-    companion files exist can fail with `SQLITE_CANTOPEN (14)`. When that occurs and no non-empty
-    `-wal` sidecar is present, fall back to `?immutable=1` so read-only digests succeed without writes.
+    companion files exist can fail with `SQLITE_CANTOPEN (14)`. Only for `SQLITE_CANTOPEN` /
+    `SQLITE_READONLY` and only when no non-empty `-wal` or `-journal` sidecar exists, fall back to
+    `?immutable=1` so read-only digests succeed without writes or torn reads.
     """
     resolved = Path(db_path).expanduser().resolve()
     if not resolved.is_file():
@@ -278,15 +308,23 @@ def _open_db_readonly(db_path: Path) -> sqlite3.Connection:
     except sqlite3.OperationalError as exc:
         if conn is not None:
             conn.close()
-        wal_path = resolved.with_name(resolved.name + "-wal")
-        has_live_wal = False
-        try:
-            has_live_wal = wal_path.is_file() and wal_path.stat().st_size > 0
-        except OSError:
-            has_live_wal = False
-        if has_live_wal:
+        err_code = getattr(exc, "sqlite_errorcode", None)
+        primary_code = (err_code & 0xFF) if isinstance(err_code, int) else None
+        can_try_immutable = (
+            (primary_code in _IMMUTABLE_FALLBACK_SQLITE_CODES)
+            if primary_code is not None
+            else (
+                "unable to open database file" in str(exc).lower()
+                or "readonly database" in str(exc).lower()
+            )
+        )
+        if not can_try_immutable:
             raise SubagentStatsError(
-                f"Unable to open WAL-active telemetry DB read-only ({resolved}): {exc}"
+                f"Unable to open telemetry DB read-only ({resolved}): {exc}"
+            ) from exc
+        if _has_live_journal_sidecar(resolved):
+            raise SubagentStatsError(
+                f"Unable to open WAL/journal-active telemetry DB read-only ({resolved}): {exc}"
             ) from exc
         imm_conn: sqlite3.Connection | None = None
         try:
@@ -300,6 +338,12 @@ def _open_db_readonly(db_path: Path) -> sqlite3.Connection:
             raise SubagentStatsError(
                 f"Unable to open telemetry DB read-only ({resolved}): {imm_exc}"
             ) from imm_exc
+    except sqlite3.Error as exc:
+        if conn is not None:
+            conn.close()
+        raise SubagentStatsError(
+            f"Unable to open telemetry DB read-only ({resolved}): {exc}"
+        ) from exc
 
 
 def parse_model_family_and_effort(model_id: str | None) -> tuple[str, str]:
@@ -1200,8 +1244,16 @@ def _resolve_window_cutoff(
     if hours is not None:
         if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours <= 0:
             raise SubagentStatsError(f"--hours must be a finite positive number, got {hours!r}")
-        ref_now = (now_utc if now_utc is not None else datetime.now(UTC)).astimezone(UTC)
-        cutoff = ref_now - timedelta(hours=float(hours))
+        if now_utc is None:
+            ref_now = datetime.now(UTC)
+        elif now_utc.tzinfo is None:
+            ref_now = now_utc.replace(tzinfo=UTC)
+        else:
+            ref_now = now_utc.astimezone(UTC)
+        try:
+            cutoff = ref_now - timedelta(hours=float(hours))
+        except OverflowError as exc:
+            raise SubagentStatsError(f"--hours value out of range: {hours!r}") from exc
         return cutoff, {"since_utc": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "hours": float(hours)}
     if since is not None:
         cutoff = _parse_iso_utc(since)
@@ -1484,6 +1536,15 @@ def generate_report(
                     raise SubagentStatsError(f"Unknown pricing_profile {pricing_profile!r}")
                 _, _, _, uw, cw, ow = default_map[pricing_profile]
                 prof_label = pricing_profile
+
+        has_sessions_table = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_sessions'"
+            ).fetchone()
+            is not None
+        )
+        if not has_sessions_table:
+            raise SubagentStatsError(f"Telemetry DB is missing required 'subagent_sessions' table: {db_path}")
 
         if source_kind:
             raw_rows = conn.execute(
