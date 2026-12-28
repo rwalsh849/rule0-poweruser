@@ -44,7 +44,8 @@
       ],
       "source_issues": [
         "rwalsh849/rule0-poweruser#1",
-        "rwalsh849/rule0-poweruser#28"
+        "rwalsh849/rule0-poweruser#28",
+        "rwalsh849/rule0-poweruser#32"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -130,7 +131,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 4,
+    "issue_count": 5,
     "issues": {
       "rwalsh849/rule0-poweruser#1": {
         "capabilities": [
@@ -158,6 +159,12 @@
         ],
         "decisions": []
       },
+      "rwalsh849/rule0-poweruser#32": {
+        "capabilities": [
+          "CAP-002"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-poweruser#9": {
         "capabilities": [
           "CAP-004",
@@ -172,6 +179,7 @@
       "rwalsh849/rule0-poweruser#1",
       "rwalsh849/rule0-poweruser#28",
       "rwalsh849/rule0-poweruser#29",
+      "rwalsh849/rule0-poweruser#32",
       "rwalsh849/rule0-poweruser#9"
     ],
     "source_prs": []

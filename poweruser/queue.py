@@ -1701,11 +1701,12 @@ def infer_pr_areas(
     pr_title: str = "",
     pr_body: str = "",
     areas: Sequence[str] = (),
+    existing_labels: Sequence[str] = (),
     exclude_numbers: Sequence[int] = (),
     requester: GitHubRequester = default_github_request,
     tracker: Optional[IssueTrackerBackend] = None,
 ) -> Dict[str, Any]:
-    """Infer canonical `area:*` labels for a PR (file globs -> referenced issues/PRs fallback; fail-closed)."""
+    """Infer canonical `area:*` labels for a PR (file globs -> referenced issues/PRs -> existing PR labels; fail-closed)."""
     eff_cfg = _resolve_effective_cfg(cfg)
     eff_tracker = _resolve_effective_tracker(repo, token, requester, tracker)
     return _infer_pr_area_labels_impl(
@@ -1715,6 +1716,7 @@ def infer_pr_areas(
         pr_title=pr_title,
         pr_body=pr_body,
         areas=areas,
+        existing_labels=existing_labels,
         github_repo=repo if "/" in repo else eff_cfg.github_repo,
         exclude_numbers=exclude_numbers,
         infer_from_paths_fn=infer_area_labels_from_paths,
