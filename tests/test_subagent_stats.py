@@ -676,13 +676,28 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
                         "Encountered error in tool execution: fake\n"
                     ),
                 },
-                # 3. PreToolUse hook deny -> hook_deny_count += 1 (NOT tool_error_count)
+                # 3. Real PreToolUse policy hook denies -> hook_deny_count (NOT context_inject_count or tool_error_count)
                 {
                     "step_index": 4,
                     "source": "MODEL",
                     "type": "GENERIC",
                     "created_at": "2026-12-27T01:00:25Z",
-                    "content": "Created At: 2026-12-27T01:00:24Z\nEncountered error in step execution: tool call denied by pre-tool hook: [SpecPreEditContext]",
+                    "content": "Created At: 2026-12-27T01:00:24Z\nEncountered error in step execution: tool call denied by pre-tool hook: [SpecPreEditContext] Spec validation failed before loading context for src/a.py",
+                },
+                # 3b. Intentional SDID context surface & concurrent dedup retries -> context_inject_count (NOT hook_deny_count)
+                {
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-12-27T01:00:25Z",
+                    "content": "Created At: 2026-12-27T01:00:25Z\nEncountered error in step execution: tool call denied by pre-tool hook: [SpecPreEditContext] Loaded SDID context for src/a.py (session receipt recorded (nodes: auth_core); review invariants and retry):",
+                },
+                {
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-12-27T01:00:26Z",
+                    "content": "Created At: 2026-12-27T01:00:26Z\nEncountered error in step execution: tool call denied by pre-tool hook: [SpecPreEditContext] Context for node(s) auth_core (src/b.py) was already surfaced by a concurrent tool call in this turn; review the invariants above and retry.",
                 },
                 # 4. General tool execution error -> tool_error_count += 1
                 {
@@ -756,6 +771,7 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
             self.assertEqual(row["requested_model_label"], "inherit")
             self.assertEqual(row["failed_command_count"], 2)
             self.assertEqual(row["hook_deny_count"], 1)
+            self.assertEqual(row["context_inject_count"], 2)
             self.assertEqual(row["tool_error_count"], 1)
             self.assertEqual(row["followup_message_count"], 1)
             self.assertEqual(row["model_switched"], 1)
@@ -776,6 +792,7 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
                         active_seconds = 200.0,
                         failed_command_count = 0,
                         hook_deny_count = 0,
+                        context_inject_count = 0,
                         tool_error_count = 0,
                         followup_message_count = 0,
                         model_switched = 0,
@@ -801,6 +818,7 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
             self.assertAlmostEqual(repaired["active_seconds"], 20.0, places=1)
             self.assertEqual(repaired["failed_command_count"], 2)
             self.assertEqual(repaired["hook_deny_count"], 1)
+            self.assertEqual(repaired["context_inject_count"], 2)
             self.assertEqual(repaired["tool_error_count"], 1)
             self.assertEqual(repaired["followup_message_count"], 1)
             self.assertEqual(repaired["model_switched"], 1)
@@ -855,6 +873,7 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
                 "failed_command_count",
                 "tool_error_count",
                 "hook_deny_count",
+                "context_inject_count",
                 "followup_message_count",
                 "model_switched",
                 "distinct_models_json",
