@@ -110,6 +110,7 @@ def audit_transcript_sandbox_isolation(
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
+            violations.append(f"L{lineno}:corrupt_transcript_json")
             continue
         ev_type = str(ev.get("type") or "")
         if lineno <= 2 and ev_type in ("USER_INPUT", "SYSTEM_MESSAGE"):

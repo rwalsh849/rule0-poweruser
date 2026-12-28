@@ -921,6 +921,17 @@ class TestSdidAblationIsolationAndAnalysis(unittest.TestCase):
             self.assertTrue(any("source_repo_access" in x for x in leaks), leaks)
             self.assertTrue(any("sibling_sandbox_access" in x for x in leaks), leaks)
 
+            # 2b. Corrupt JSONL line in transcript fails closed instead of being silently skipped
+            corrupt_tx = root / "corrupt_transcript.jsonl"
+            corrupt_tx.write_text("{not-json\n", encoding="utf-8")
+            corrupt_leaks = audit_transcript_sandbox_isolation(
+                corrupt_tx,
+                sandbox_dir=sb_mine,
+                sandbox_root=sb_root,
+                forbidden_source_roots=(src_repo,),
+            )
+            self.assertEqual(corrupt_leaks, ["L1:corrupt_transcript_json"])
+
             # 3. Anonymized bundle export merges telemetry_extra and fails closed on forbidden tokens
             manifest_path = root / "manifest.json"
             manifest_path.write_text(

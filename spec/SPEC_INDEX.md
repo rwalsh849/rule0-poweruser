@@ -6,7 +6,7 @@
 
 | ID | Name | Tier | Depends On | Forbidden Deps | Capabilities | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `benchmarks` | Multi-Model Effort Benchmark Harness & Analyzer | `domain` | - | queue_tracker, train_worktree, cli_entrypoint | CAP-005 | Reproducible multi-model / effort-tier benchmark runner and statistical analyzer for agent task difficulty and cost/quality curves. |
+| `benchmarks` | Multi-Model Effort Benchmark Harness & Analyzer | `domain` | subagent_telemetry | queue_tracker, train_worktree, cli_entrypoint | CAP-005 | Reproducible multi-model / effort-tier benchmark runner, subagent transcript grader, and statistical analyzer for agent task difficulty and cost/quality curves. |
 | `cli_entrypoint` | Unified Poweruser CLI Dispatcher | `adapter` | config_plugin, queue_tracker, train_worktree, subagent_telemetry, benchmarks | - | CAP-006 | Pure-stdlib `poweruser` CLI routing queue, train, worktree, bootstrap, quota-audit, subagent-stats, route, subagent-hook, and benchmarks. |
 | `config_plugin` | Poweruser Config & Rule0 Plugin Seam | `core` | - | queue_tracker, train_worktree, subagent_telemetry, benchmarks, cli_entrypoint | CAP-001 | Pure-stdlib configuration loader (.agents/poweruser.json and .agents/rule0.json), compatibility helpers, and Rule0Plugin registration. |
 | `queue_tracker` | Multi-Worker Issue Queue & Tracker Engine | `domain` | config_plugin | train_worktree, subagent_telemetry, benchmarks, cli_entrypoint | CAP-002 | Tracker-agnostic issue queue claiming, area/target-file locking, spec-first funnel triage, and issue lifecycle synchronization. |
@@ -53,3 +53,4 @@
 | Source Type | Ref | Capabilities | Decisions |
 | :--- | :--- | :--- | :--- |
 | `issue` | `rwalsh849/rule0-poweruser#1` | CAP-001, CAP-002, CAP-003, CAP-004, CAP-005, CAP-006 | DEC-001 |
+| `issue` | `rwalsh849/rule0-poweruser#9` | CAP-004, CAP-005 | - |

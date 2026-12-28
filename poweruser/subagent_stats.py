@@ -1078,13 +1078,13 @@ def audit_repo_model_pins(repo_root: Path) -> list[dict[str, Any]]:
     root = Path(repo_root).resolve()
     candidates: list[Path] = []
     agents_md = root / "AGENTS.md"
-    if agents_md.is_file():
+    if agents_md.is_file() and not agents_md.is_symlink() and agents_md.resolve().is_relative_to(root):
         candidates.append(agents_md)
     for rel_dir in (".agents/rules", ".agents/skills"):
         d = root / rel_dir
-        if d.is_dir():
+        if d.is_dir() and not d.is_symlink():
             for p in sorted(d.rglob("*.md")):
-                if p.is_file():
+                if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(root):
                     candidates.append(p)
 
     findings: list[dict[str, Any]] = []
