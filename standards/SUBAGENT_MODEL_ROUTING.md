@@ -25,7 +25,9 @@ Pick the first matching row based on **Task Complexity**, **Context Certainty**,
 | **Unknown context / root-cause forensics / production incident** | **Unknown** (no test/spec oracle yet) | Interactive or autonomous | **`Gemini Neon (High)`** or **`Gemini Carbon (High)`** | Cross-family second opinion | Inconclusive root cause |
 | **Upstream architecture / `DEC-*` & `CAP-*` spec authoring / security & concurrency proofs** | **High ambiguity** (low mechanical feedback) | Interactive or autonomous | **`Gemini Neon (High)`** or **`Gemini Carbon (High)`** | Human gate / cold audit | Any unverified invariant |
 | **Adversarial review / holdout-test generation ("Looking for Trouble")** | Adversarial (breaking a "passing" PR) | Autonomous burst | **`Gemini Neon (High)`** *(different family from author)* | **`Gemini Carbon (High)`** | Tier-2 / critical blast radius |
-| **Interactive human-in-the-loop chat with `>= 5m` pauses** | Any | Interactive (`>= 5m` idle gaps) | **`Gemini Neon (Medium/High)`** or **`Gemini Carbon (Low)`** *(avoid `Hydrogen` and `Helium`)* | Fresh chat / `/compact` before resuming after `> 25m` | Context `> 150k` after long idle pause |
+| **Interactive human-in-the-loop chat with `>= 5m` pauses** | Any | Interactive (`>= 5m` idle gaps) | **`Gemini Neon (Medium/High)`** or **`Gemini Carbon (Low)`** *(avoid `Hydrogen` and `Helium`)* | **Advisory** fresh-tab rollover with evidence (never forced) | Context `> 200k` or ops→SDLC burndown pivot |
+
+> **Warm-Worker Cold-Audit Fix Loop & Parallel CI:** When a PR receives `FIX_NOW` findings from a Cold-Context Diff Audit, keep the implementing subagent idle while PR CI and Cold Audit run **in parallel**, then route `FIX_NOW` blockers (and any CI failures) back to that **same warm `conversationId`** via `send_message` instead of spawning a cold-start Fix Worker. In long coordinator tabs (`> 200k` tokens or pivoting from ops triage into multi-PR SDLC burndown), **advise the user with concrete evidence** (current token count, cold-wipe risk, observed orchestration BCU) rather than forcing a rollover.
 
 ---
 

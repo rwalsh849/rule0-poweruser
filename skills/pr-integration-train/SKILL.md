@@ -5,7 +5,7 @@ description: Batch-integrate multiple open PRs onto an isolated `integrate/*` br
 
 # Batch PR Integration Train (`pr-integration-train`)
 
-Use when integrating `>= 2` open PRs instead of merging PRs one-by-one directly into `main`.
+Use when integrating `>= 2` open PRs — or sequential cars of a multi-car `worktrain` epic — instead of merging PRs one-by-one directly into `main` (which pays redundant PR CI + `main` CI + pre-prod waits between every car).
 
 ## Non-Negotiable Invariants
 
