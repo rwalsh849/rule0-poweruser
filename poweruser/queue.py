@@ -1974,6 +1974,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean_push = sub.add_parser("cleanup-merged-issues")
     p_clean_push.add_argument("--before-sha", default=None, help="Previous default-branch SHA (defaults to BEFORE_SHA env var)")
     p_clean_push.add_argument("--head-sha", default=None, help="New default-branch SHA (defaults to HEAD_SHA env var)")
+    from poweruser._queue_watch import register_watch_subparsers
+
+    register_watch_subparsers(sub)
     return parser
 
 
@@ -2176,6 +2179,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 before_sha=before_sha,
                 head_sha=head_sha,
                 github_repo=target if "/" in target else cfg.github_repo,
+            )
+        elif args.command in ("wait-next", "audit-stale"):
+            from poweruser._queue_watch import dispatch_watch_command
+
+            out = dispatch_watch_command(
+                args, target=target, cfg=cfg, repo_dir=repo_dir, tracker=tracker, list_queue_callable=list_queue
             )
         else:
             raise WorkQueueError(f"Unknown command: {args.command}")
