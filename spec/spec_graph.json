@@ -87,6 +87,7 @@
       "source_issues": [
         "rwalsh849/rule0-poweruser#1",
         "rwalsh849/rule0-poweruser#37",
+        "rwalsh849/rule0-poweruser#42",
         "rwalsh849/rule0-poweruser#9"
       ],
       "source_prs": [],
@@ -132,7 +133,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 6,
+    "issue_count": 7,
     "issues": {
       "rwalsh849/rule0-poweruser#1": {
         "capabilities": [
@@ -172,6 +173,12 @@
         ],
         "decisions": []
       },
+      "rwalsh849/rule0-poweruser#42": {
+        "capabilities": [
+          "CAP-004"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-poweruser#9": {
         "capabilities": [
           "CAP-004",
@@ -188,6 +195,7 @@
       "rwalsh849/rule0-poweruser#29",
       "rwalsh849/rule0-poweruser#32",
       "rwalsh849/rule0-poweruser#37",
+      "rwalsh849/rule0-poweruser#42",
       "rwalsh849/rule0-poweruser#9"
     ],
     "source_prs": []
@@ -329,7 +337,8 @@
         "poweruser/subagent_stats.py",
         "poweruser/subagent_hook.py",
         "poweruser/_subagent_metadata.py",
-        "poweruser/_subagent_timing.py"
+        "poweruser/_subagent_timing.py",
+        "poweruser/_subagent_faults.py"
       ],
       "name": "Quota Audit & Continuous SQLite Subagent Telemetry/Routing",
       "purpose": "Antigravity quota auditing, SQLite subagent run telemetry, cost/effort routing recommendations, and PostToolUse hook capture.",

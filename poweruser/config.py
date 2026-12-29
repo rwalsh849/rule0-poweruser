@@ -133,6 +133,8 @@ class SubagentStatsConfig:
     anonymize_repo_names: bool = False
     forbidden_leak_tokens: tuple[str, ...] = ()
     auto_log_on_hook: bool = True
+    log_fault_catches: bool = False
+    fault_catch_repos: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -349,6 +351,8 @@ def _parse_subagent_stats(raw: Mapping[str, Any]) -> SubagentStatsConfig:
         anonymize_repo_names=bool(raw.get("anonymize_repo_names", False)),
         forbidden_leak_tokens=_as_str_tuple(raw.get("forbidden_leak_tokens"), ()),
         auto_log_on_hook=bool(raw.get("auto_log_on_hook", True)),
+        log_fault_catches=_require_bool(raw.get("log_fault_catches"), "subagent_stats.log_fault_catches", False),
+        fault_catch_repos=_as_str_tuple(raw.get("fault_catch_repos"), ()),
     )
 
 

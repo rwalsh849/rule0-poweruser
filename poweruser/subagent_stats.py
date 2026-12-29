@@ -24,6 +24,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from poweruser._subagent_faults import (
+    FAULT_COLUMN_DEFAULTS,
+    FAULT_COLUMN_NAMES,
+    add_fault_sync_args,
+    build_fault_catch_summary,
+    ensure_fault_schema,
+    extract_transcript_fault_signals,
+    render_fault_catch_markdown,
+    run_fault_sync_from_args,
+)
 from poweruser._subagent_metadata import (
     build_spawn_index,
     extract_repo_alias_from_text,
@@ -43,7 +53,7 @@ from poweruser._subagent_timing import (
     render_timing_markdown,
 )
 from poweruser._subagent_timing import classify_cli_command as _classify_cli_command
-from poweruser.config import resolve_brain_dir, resolve_subagent_db_path
+from poweruser.config import load_config, resolve_brain_dir, resolve_subagent_db_path
 
 classify_cli_command = _classify_cli_command
 
@@ -235,6 +245,7 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.executescript(SCHEMA_SQL)
+    ensure_fault_schema(conn)
     existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(subagent_sessions)").fetchall()}
     for col_name, col_ddl in (
         ("ablation_arm", "TEXT"),
@@ -695,6 +706,7 @@ def parse_transcript_metrics(
         parsed_events,
         active_gap_threshold_seconds=_ACTIVE_GAP_THRESHOLD_SECONDS,
     )
+    fault_metrics = extract_transcript_fault_signals(parsed_events)
 
     return {
         "conversation_id": cid,
@@ -787,6 +799,7 @@ def parse_transcript_metrics(
         "model_switched": 1 if len(distinct_models) > 1 else 0,
         "distinct_models_json": json.dumps(distinct_models),
         **timing_metrics,
+        **fault_metrics,
     }
 
 
@@ -873,6 +886,7 @@ _SESSION_COLUMNS: tuple[str, ...] = (
     "model_switched",
     "distinct_models_json",
     *TIMING_COLUMN_NAMES,
+    *FAULT_COLUMN_NAMES,
 )
 
 
@@ -905,7 +919,7 @@ def upsert_session(conn: sqlite3.Connection, record: Mapping[str, Any]) -> str:
     ).fetchone()
 
     merged_record = dict(record)
-    for col, default_val in TIMING_COLUMN_DEFAULTS.items():
+    for col, default_val in (*TIMING_COLUMN_DEFAULTS.items(), *FAULT_COLUMN_DEFAULTS.items()):
         if merged_record.get(col) is None:
             merged_record[col] = existing[col] if (existing is not None and existing[col] is not None) else default_val
     if existing is not None:
@@ -1013,8 +1027,9 @@ def repair_db_metadata(
     counts = {"scanned": 0, "repaired": 0, "cycles_broken": 0, "pruned_roots": 0}
     conn = open_db(db_path)
     try:
-        timing_select = ", ".join(TIMING_COLUMN_NAMES)
-        timing_set = ", ".join(f"{col} = ?" for col in TIMING_COLUMN_NAMES)
+        extra_cols = (*TIMING_COLUMN_NAMES, *FAULT_COLUMN_NAMES)
+        timing_select = ", ".join(extra_cols)
+        timing_set = ", ".join(f"{col} = ?" for col in extra_cols)
         rows = conn.execute(
             f"""
             SELECT conversation_id, parent_conversation_id, role, subagent_type, repo_alias,
@@ -1064,7 +1079,7 @@ def repair_db_metadata(
             new_followups = int(row["followup_message_count"] or 0)
             new_model_switched = int(row["model_switched"] or 0)
             new_distinct_models = str(row["distinct_models_json"] or "[]")
-            new_timing: dict[str, Any] = {col: row[col] for col in TIMING_COLUMN_NAMES}
+            new_timing: dict[str, Any] = {col: row[col] for col in extra_cols}
 
             if tpath is not None:
                 parsed = parse_transcript_metrics(
@@ -1096,7 +1111,7 @@ def repair_db_metadata(
                     new_followups = int(parsed["followup_message_count"])
                     new_model_switched = int(parsed["model_switched"])
                     new_distinct_models = str(parsed["distinct_models_json"])
-                    new_timing = {col: parsed[col] for col in TIMING_COLUMN_NAMES}
+                    new_timing = {col: parsed[col] for col in extra_cols}
             else:
                 if spawn_meta:
                     new_parent = spawn_meta.get("parent_conversation_id") or new_parent
@@ -1138,7 +1153,7 @@ def repair_db_metadata(
                 or new_followups != int(row["followup_message_count"] or 0)
                 or new_model_switched != int(row["model_switched"] or 0)
                 or new_distinct_models != str(row["distinct_models_json"] or "[]")
-                or any(new_timing[col] != row[col] for col in TIMING_COLUMN_NAMES)
+                or any(new_timing[col] != row[col] for col in extra_cols)
             )
             if changed:
                 conn.execute(
@@ -1182,7 +1197,7 @@ def repair_db_metadata(
                         new_followups,
                         new_model_switched,
                         new_distinct_models,
-                        *(new_timing[col] for col in TIMING_COLUMN_NAMES),
+                        *(new_timing[col] for col in extra_cols),
                         cid,
                     ),
                 )
@@ -1691,6 +1706,9 @@ def generate_report(
         }
         if include_anomalies:
             result["anomalies"] = _build_anomalies_section(filtered, uw=uw, cw=cw, ow=ow, top_n=top_n)
+        fault_summary = build_fault_catch_summary(conn)
+        if fault_summary is not None:
+            result["fault_catches"] = fault_summary
         return result
     finally:
         conn.close()
@@ -1851,6 +1869,7 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
             ]
         )
 
+    lines.extend(render_fault_catch_markdown(report.get("fault_catches")))
     stale_pins = report.get("stale_model_pins") or []
     if stale_pins:
         lines.extend(
@@ -2051,6 +2070,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="With --repair-metadata, delete live rows whose repaired parent_conversation_id is NULL (misclassified root coordinators)",
     )
+    add_fault_sync_args(p_sync, for_sync_cmd=True)
+
+    p_faults = sub.add_parser("fault-sync", help="Opt-in sync/backfill of S0–S5 repo fault-catch snapshots into SQLite")
+    add_fault_sync_args(p_faults, for_sync_cmd=False)
 
     p_rep = sub.add_parser("report", help="Recompute Pareto & cache-TTL report directly from SQLite")
     p_rep.add_argument("--db-path", type=Path, default=None)
@@ -2102,8 +2125,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 prune_roots=bool(args.prune_roots),
                 anonymize_repo=args.anonymize,
             )
+        cfg_sub = load_config(args.repo_root, allow_missing=True).subagent_stats if args.repo_root is not None else None
+        if args.with_fault_catches or (cfg_sub is not None and cfg_sub.log_fault_catches):
+            out["fault_catches"] = run_fault_sync_from_args(
+                db_path,
+                args,
+                open_db_fn=open_db,
+                configured_repos=cfg_sub.fault_catch_repos if cfg_sub is not None else (),
+            )
         print(json.dumps(out, indent=2))
         return 0
+
+    if args.cmd == "fault-sync":
+        cfg_sub = load_config(args.repo_root, allow_missing=True).subagent_stats if args.repo_root is not None else None
+        fres = run_fault_sync_from_args(
+            db_path,
+            args,
+            open_db_fn=open_db,
+            configured_repos=cfg_sub.fault_catch_repos if cfg_sub is not None else (),
+        )
+        print(json.dumps({"ok": not fres["errors"], "db_path": str(db_path), **fres}, indent=2))
+        return 0 if not fres["errors"] else 1
 
     if args.cmd == "report":
         try:

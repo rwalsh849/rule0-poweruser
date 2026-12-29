@@ -20,6 +20,7 @@ _SUBCOMMANDS: tuple[tuple[str, str], ...] = (
     ("bootstrap", "Run `SessionStart` worktree status and opt-in safe sync"),
     ("quota-audit", "Audit Antigravity transcript token quota, context size, and prompt-cache efficiency"),
     ("subagent-sync", "Idempotently ingest Antigravity subagent transcripts into SQLite"),
+    ("fault-sync", "Opt-in sync/backfill of S0–S5 repo fault-catch snapshots and session-PR joins into SQLite"),
     ("subagent-report", "Recompute Pareto, cache-TTL, and pricing-profile reports from SQLite"),
     ("subagent-hook", "Optional non-blocking Antigravity Stop hook for continuous telemetry logging"),
     ("route", "Calculate recommended subagent model & effort tier from empirical rules + SQLite"),
@@ -73,6 +74,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from poweruser import subagent_stats
 
         return int(subagent_stats.main(["sync", *rest]))
+    if cmd == "fault-sync":
+        from poweruser import subagent_stats
+
+        return int(subagent_stats.main(["fault-sync", *rest]))
     if cmd == "subagent-report":
         from poweruser import subagent_stats
 

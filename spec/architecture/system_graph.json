@@ -39,7 +39,7 @@
       "depends_on": ["config_plugin"],
       "forbidden_deps": ["queue_tracker", "train_worktree", "benchmarks", "cli_entrypoint"],
       "capabilities": ["CAP-004"],
-      "module_globs": ["poweruser/quota_audit.py", "poweruser/subagent_stats.py", "poweruser/subagent_hook.py", "poweruser/_subagent_metadata.py", "poweruser/_subagent_timing.py"]
+      "module_globs": ["poweruser/quota_audit.py", "poweruser/subagent_stats.py", "poweruser/subagent_hook.py", "poweruser/_subagent_metadata.py", "poweruser/_subagent_timing.py", "poweruser/_subagent_faults.py"]
     },
     {
       "id": "benchmarks",
