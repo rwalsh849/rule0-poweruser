@@ -651,41 +651,44 @@ def sync_repo_fault_catches(
         canonical_alias, aliases = _resolve_repo_aliases_for_root(root)
         synced_repos.append(canonical_alias)
 
-        # Single-pass series optimization (#48): reuse one Git hunk/tag/structural parse across timestamps
+        # Single-pass series optimization (#48): reuse one Git hunk/tag/structural parse across timestamps.
+        # Partition any historical online rows (e.g. prior-day offline=0 snapshots under --recompute-existing)
+        # so they never force the entire offline historical series back to per-offset Git reparsing.
         evaluated: list[tuple[bool, bool, datetime, dict[str, Any]]] = []
-        used_series = False
-        if len(targets) > 1 and (scorecard_series_fn is not None or scorecard_fn is None):
-            hist_offlines = {snap_off for is_cur, _ts, snap_off, _dt in targets if not is_cur}
-            if len(hist_offlines) <= 1:
-                hist_offline_flag = next(iter(hist_offlines), bool(offline))
-                cur_online_flag = any(is_cur and not snap_off for is_cur, _ts, snap_off, _dt in targets)
-                ts_list = [None if is_cur else ts for is_cur, ts, _off, _dt in targets]
-                try:
-                    series_fn = scorecard_series_fn or _invoke_rule0_scorecard_series
-                    series_out = series_fn(
-                        root,
-                        as_of_timestamps=ts_list,
-                        window_days=eff_win_days,
-                        offline=hist_offline_flag,
-                        current_online=cur_online_flag,
-                    )
-                except RuntimeError as exc:
-                    errors.append({"repo": canonical_alias, "error": str(exc)})
-                    continue
-                if series_out is not None and len(series_out) == len(targets):
-                    used_series = True
-                    series_batches_used += 1
-                    for (is_cur, _ts, snap_off, snap_dt), sc in zip(targets, series_out):
-                        evaluated.append((is_cur, snap_off, snap_dt, dict(sc)))
+        series_targets = [t for t in targets if t[0] or t[2]]
+        extra_online_hist = [t for t in targets if (not t[0]) and (not t[2])]
+        if len(series_targets) > 1 and (scorecard_series_fn is not None or scorecard_fn is None):
+            cur_online_flag = any(is_cur and not snap_off for is_cur, _ts, snap_off, _dt in series_targets)
+            ts_list = [None if is_cur else ts for is_cur, ts, _off, _dt in series_targets]
+            try:
+                series_fn = scorecard_series_fn or _invoke_rule0_scorecard_series
+                series_out = series_fn(
+                    root,
+                    as_of_timestamps=ts_list,
+                    window_days=eff_win_days,
+                    offline=True,
+                    current_online=cur_online_flag,
+                )
+            except RuntimeError as exc:
+                errors.append({"repo": canonical_alias, "error": str(exc)})
+                continue
+            if series_out is not None and len(series_out) == len(series_targets):
+                series_batches_used += 1
+                for (is_cur, _ts, snap_off, snap_dt), sc in zip(series_targets, series_out):
+                    evaluated.append((is_cur, snap_off, snap_dt, dict(sc)))
+                remaining_targets = extra_online_hist
+            else:
+                remaining_targets = targets
+        else:
+            remaining_targets = targets
 
-        if not used_series:
-            for is_cur, as_of_ts, snap_off, snap_dt in targets:
-                try:
-                    sc = runner(root, window_days=eff_win_days, offline=snap_off, as_of_ts=as_of_ts)
-                except RuntimeError as exc:
-                    errors.append({"repo": canonical_alias, "error": str(exc)})
-                    continue
-                evaluated.append((is_cur, snap_off, snap_dt, dict(sc)))
+        for is_cur, as_of_ts, snap_off, snap_dt in remaining_targets:
+            try:
+                sc = runner(root, window_days=eff_win_days, offline=snap_off, as_of_ts=as_of_ts)
+            except RuntimeError as exc:
+                errors.append({"repo": canonical_alias, "error": str(exc)})
+                continue
+            evaluated.append((is_cur, snap_off, snap_dt, dict(sc)))
 
         for is_cur, snap_offline, snap_dt, sc in evaluated:
             fsa = sc.get("fault_slippage") or {}
