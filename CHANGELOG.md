@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.13 (2026-12-29)
+
+Drop-in patch release adding PR-authorship provenance (`author` vs. `integrator` vs. `observer`) in `session_pr_faults` (`#46`), `taxonomy_version`/`rule0_version` stamping with `fault-sync --recompute-existing` and stale-taxonomy warnings (`#47`), single-pass `build_scorecard_series()` backfill dispatch (`#48`), and opt-in crash-resilient wave checkpointing (`wave-checkpoint`) plus outer supervisor revival preflight (`revive-check`, `#49`, PR #50).
+
+### Added & Fixed
+- **PR Authorship Provenance (`poweruser/_subagent_faults.py`, `tests/test_subagent_faults.py` — PR #50, closes #46):**
+  - Tagged PR URLs opened via `gh pr create` / `Creating pull request for` as `role: "author"` vs. `role: "reference"` in `pr_numbers_json` and idempotently migrated `session_pr_faults` with `link_role` (`author` | `integrator` | `observer`), restricting model/effort S4/S5 escape attribution to distinct authored PRs while reporting excluded integrator/observer link counts.
+- **Taxonomy Versioning & `--recompute-existing` (`poweruser/_subagent_faults.py`, `tests/test_subagent_faults.py` — PR #50, closes #47):**
+  - Added `taxonomy_version` (`"2.0"`) and `rule0_version` columns to `repo_fault_snapshots` (migrating legacy rows as `'1.0'`), added `poweruser fault-sync --recompute-existing`, and surfaced stale-taxonomy warnings in `poweruser subagent-report`.
+- **Single-Pass Historical Backfill Dispatch (`poweruser/_subagent_faults.py`, `tests/test_subagent_faults.py` — PR #50, closes #48):**
+  - Wired `_invoke_rule0_scorecard_series()` to dispatch `rule0.scorecard.build_scorecard_series()` once per `(repo, window_days)` batch (partitioning prior-day `offline=0` rows under `--recompute-existing` cleanly) with transparent per-offset fallback on older `rule0` versions.
+- **Wave Checkpointing & Outer Revival Preflight (`poweruser/_queue_watch.py`, `poweruser/queue.py`, `standards/WORK_QUEUE_AND_TRAIN.md`, `spec/capabilities/CAP-002.md`, `tests/test_queue_watch.py` — PR #50, closes #49):**
+  - Added opt-in atomic checkpointing (`poweruser queue wave-checkpoint`, `wait-next --checkpoint-path auto|<relpath>`) defaulting to `<common_gitdir>/poweruser_wave_state.json` (failing closed on symlinks and `..` traversal) and fail-closed `poweruser queue revive-check` (`revive` | `idle` | `governor_stop`) for outer `launchd`/`cron`/`/schedule` supervisors.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.12` → `0.2.13`):** Zero breaking CLI, SQLite, or config changes. Existing SQLite databases auto-migrate idempotently on first open; run `poweruser subagent-sync --repair-metadata && poweruser fault-sync --recompute-existing` to upgrade historical sessions to `author` PR provenance and refresh pre-`v2.0` snapshots.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.14" "rule0-sdid==0.14.4" "rule0-poweruser==0.2.13"`.
+
 ## 0.2.12 (2026-12-29)
 
 Drop-in patch release adding strictly opt-in S0–S5 fault-catch telemetry, S1/S3 reconciliation, session-to-PR joins, and historical backfill (`poweruser fault-sync`, `subagent-sync --with-fault-catches`, `#42`, PR #44) plus the zero-token-burn reactive queue poller (`poweruser queue wait-next`), stale-claim auditor (`poweruser queue audit-stale`), and configurable context/quota governors (`#43`, PR #45).
