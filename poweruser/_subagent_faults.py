@@ -29,6 +29,8 @@ from typing import Any
 
 from poweruser._subagent_metadata import normalize_repo_alias
 
+FAULT_TAXONOMY_VERSION: str = "2.0"
+
 FAULT_SESSION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("pr_numbers_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("s1_gate_cmd_failures", "INTEGER NOT NULL DEFAULT 0"),
@@ -75,6 +77,8 @@ CREATE TABLE IF NOT EXISTS repo_fault_snapshots (
     escape_rate_per_10_features REAL,
     defense_ladder_graduation_pct REAL,
     friction_telemetry_enabled INTEGER NOT NULL DEFAULT 0,
+    taxonomy_version TEXT NOT NULL DEFAULT '1.0',
+    rule0_version TEXT,
     details_json TEXT NOT NULL DEFAULT '{}',
     ingested_at_utc TEXT NOT NULL,
     PRIMARY KEY (repo_alias, as_of_date, window_days, offline)
@@ -87,6 +91,7 @@ CREATE TABLE IF NOT EXISTS session_pr_faults (
     conversation_id TEXT NOT NULL,
     repo_alias TEXT NOT NULL,
     pr_number INTEGER NOT NULL,
+    link_role TEXT NOT NULL DEFAULT 'observer',
     model_family TEXT,
     effort_tier TEXT,
     s1_session_hook_denies INTEGER NOT NULL DEFAULT 0,
@@ -105,9 +110,13 @@ CREATE INDEX IF NOT EXISTS idx_session_pr_faults_repo_pr
     ON session_pr_faults(repo_alias, pr_number);
 CREATE INDEX IF NOT EXISTS idx_session_pr_faults_model
     ON session_pr_faults(model_family, effort_tier);
+CREATE INDEX IF NOT EXISTS idx_session_pr_faults_role
+    ON session_pr_faults(link_role, model_family, effort_tier);
 """
 
 _PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)\b")
+_GH_PR_CREATE_CMD_RE = re.compile(r"\bgh\s+(?:-[A-Za-z]\s+\S+\s+)*pr\s+create\b")
+_GH_PR_CREATING_OUT_RE = re.compile(r"Creating pull request for\b")
 _CMD_FAIL_PREFIX_RE = re.compile(
     r"^(?:(?:Created At|Completed At):[^\n]*\n)*Command exited with code ([1-9]\d*)\."
 )
@@ -145,8 +154,12 @@ def ensure_fault_schema(conn: sqlite3.Connection) -> None:
     snap_cols = {row["name"]: row for row in snap_info}
     if "s5_observability" not in snap_cols:
         conn.execute("ALTER TABLE repo_fault_snapshots ADD COLUMN s5_observability TEXT NOT NULL DEFAULT 'unmeasured'")
-        snap_info = conn.execute("PRAGMA table_info(repo_fault_snapshots)").fetchall()
-        snap_cols = {row["name"]: row for row in snap_info}
+    if "taxonomy_version" not in snap_cols:
+        conn.execute("ALTER TABLE repo_fault_snapshots ADD COLUMN taxonomy_version TEXT NOT NULL DEFAULT '1.0'")
+    if "rule0_version" not in snap_cols:
+        conn.execute("ALTER TABLE repo_fault_snapshots ADD COLUMN rule0_version TEXT")
+    snap_info = conn.execute("PRAGMA table_info(repo_fault_snapshots)").fetchall()
+    snap_cols = {row["name"]: row for row in snap_info}
     s5_col = snap_cols.get("s5_prod_release_escapes")
     if s5_col is not None and int(s5_col["notnull"]) == 1:
         conn.execute("ALTER TABLE repo_fault_snapshots RENAME TO _repo_fault_snapshots_old")
@@ -163,7 +176,8 @@ def ensure_fault_schema(conn: sqlite3.Connection) -> None:
                 s4_post_main_72h_escapes, s5_prod_release_escapes, s5_observability,
                 left_shift_pre_main_pct, pre_prod_catch_pct,
                 escape_rate_per_10_features, defense_ladder_graduation_pct,
-                friction_telemetry_enabled, details_json, ingested_at_utc
+                friction_telemetry_enabled, taxonomy_version, rule0_version,
+                details_json, ingested_at_utc
             )
             SELECT
                 repo_alias, repo_root, as_of_utc, as_of_date, window_days, offline,
@@ -178,37 +192,76 @@ def ensure_fault_schema(conn: sqlite3.Connection) -> None:
                 left_shift_pre_main_pct,
                 CASE WHEN s5_observability = 'instrumented' THEN pre_prod_catch_pct ELSE NULL END,
                 escape_rate_per_10_features, defense_ladder_graduation_pct,
-                friction_telemetry_enabled, details_json, ingested_at_utc
+                friction_telemetry_enabled, taxonomy_version, rule0_version,
+                details_json, ingested_at_utc
             FROM _repo_fault_snapshots_old
             """
         )
         conn.execute("DROP TABLE _repo_fault_snapshots_old")
 
+    pr_cols = {row["name"] for row in conn.execute("PRAGMA table_info(session_pr_faults)").fetchall()}
+    if "link_role" not in pr_cols:
+        conn.execute("ALTER TABLE session_pr_faults ADD COLUMN link_role TEXT NOT NULL DEFAULT 'observer'")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_session_pr_faults_role ON session_pr_faults(link_role, model_family, effort_tier)"
+    )
+
 
 def extract_transcript_fault_signals(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Extract PR URLs and local S1/S3 catch signals from parsed transcript events (0 network calls)."""
-    seen_prs: set[tuple[str, int]] = set()
+    """Extract PR URLs (with author vs. reference provenance) and local S1/S3 catch signals (0 network calls)."""
+    pr_roles: dict[tuple[str, int], str] = {}
     s1_gate_cmd_failures = 0
     s3_cold_audit_catches = 0
     s3_train_catches = 0
+    pending_pr_create_window = 0
+
+    def _record_pr(slug: str, pr_num: int, role: str) -> None:
+        key = (slug.lower(), pr_num)
+        if role == "author" or key not in pr_roles:
+            pr_roles[key] = role
 
     for ev in events:
         if not isinstance(ev, Mapping):
             continue
         ev_type = str(ev.get("type") or "")
         content = str(ev.get("content") or "")
+
+        if ev_type == "PLANNER_RESPONSE":
+            tcs = ev.get("tool_calls") or ()
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if isinstance(tc, Mapping):
+                        tc_blob = json.dumps(tc, default=str)
+                        if _GH_PR_CREATE_CMD_RE.search(tc_blob):
+                            pending_pr_create_window = 4
+                            break
+
         if not content:
             continue
 
         # 1. Extract GitHub PR links touched/created in tool outputs, messages, or planner responses
+        is_cmd_fail = (ev_type == "GENERIC" and bool(_CMD_FAIL_PREFIX_RE.match(content))) or (
+            ev_type == "SYSTEM_MESSAGE" and bool(_BG_CMD_FAIL_RE.search(content[:500]))
+        )
+        is_pr_create_output = ev_type in ("GENERIC", "SYSTEM_MESSAGE") and not is_cmd_fail and (
+            bool(_GH_PR_CREATING_OUT_RE.search(content))
+            or bool(_GH_PR_CREATE_CMD_RE.search(content))
+            or pending_pr_create_window > 0
+        )
         if "github.com/" in content and "/pull/" in content:
+            found_any = False
             for slug, pr_s in _PR_URL_RE.findall(content):
                 try:
                     pr_num = int(pr_s)
                 except ValueError:
                     continue
                 if pr_num > 0:
-                    seen_prs.add((slug.lower(), pr_num))
+                    found_any = True
+                    _record_pr(slug, pr_num, "author" if is_pr_create_output else "reference")
+            if found_any and is_pr_create_output:
+                pending_pr_create_window = 0
+        elif ev_type in ("GENERIC", "SYSTEM_MESSAGE") and pending_pr_create_window > 0:
+            pending_pr_create_window -= 1
 
         # 2. Failed CLI gate/test commands (S1 catches) & train rollbacks (S3 catches)
         if ev_type == "GENERIC":
@@ -232,8 +285,8 @@ def extract_transcript_fault_signals(events: Sequence[Mapping[str, Any]]) -> dic
                 s3_cold_audit_catches += 1
 
     pr_list = [
-        {"repo": slug, "pr": pr_num}
-        for slug, pr_num in sorted(seen_prs, key=lambda x: (x[0], x[1]))
+        {"repo": slug, "pr": pr_num, "role": role}
+        for (slug, pr_num), role in sorted(pr_roles.items(), key=lambda x: (x[0][0], x[0][1]))
     ]
     return {
         "pr_numbers_json": json.dumps(pr_list),
@@ -264,6 +317,43 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
+
+
+def _detect_rule0_version() -> str | None:
+    """Best-effort detection of installed `rule0.__version__` without hard-coupling."""
+    try:
+        import rule0 as _r0  # type: ignore[import-not-found]  # rule0-ok: intentional optional rule0 interop seam
+
+        ver = str(getattr(_r0, "__version__", "") or "").strip()
+        return ver or None
+    except ImportError:
+        return None
+
+
+def _invoke_rule0_scorecard_series(
+    repo_root: Path,
+    *,
+    as_of_timestamps: Sequence[int | None],
+    window_days: int,
+    offline: bool,
+    current_online: bool,
+) -> list[dict[str, Any]] | None:
+    """Run `rule0.scorecard.build_scorecard_series()` once across timestamps when available."""
+    try:
+        from rule0 import scorecard as _r0_scorecard  # type: ignore[import-not-found]  # rule0-ok: intentional optional rule0 interop seam
+    except ImportError:
+        return None
+    fn = getattr(_r0_scorecard, "build_scorecard_series", None)
+    if not callable(fn):
+        return None
+    series = fn(
+        repo_root,
+        as_of_timestamps=as_of_timestamps,
+        window_days=window_days,
+        offline=offline,
+        current_online=current_online,
+    )
+    return [dict(item) for item in series]
 
 
 def _invoke_rule0_scorecard(
@@ -468,16 +558,21 @@ def sync_repo_fault_catches(
     offline: bool = False,
     backfill_days: int = 0,
     step_days: int = 7,
+    recompute_existing: bool = False,
     scorecard_fn: Any = None,
+    scorecard_series_fn: Any = None,
 ) -> dict[str, Any]:
     """Idempotently ingest S0–S5 scorecard snapshots and session-PR joins into SQLite."""
     ensure_fault_schema(conn)
     now_dt = datetime.now(tz=UTC)
     now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    today_date = now_dt.strftime("%Y-%m-%d")
     runner = scorecard_fn or _invoke_rule0_scorecard
+    rule0_ver = _detect_rule0_version()
 
     snapshots_upserted = 0
     pr_links_upserted = 0
+    series_batches_used = 0
     errors: list[dict[str, str]] = []
     synced_repos: list[str] = []
 
@@ -490,32 +585,118 @@ def sync_repo_fault_catches(
             offsets.append(d)
             d += eff_step
 
+    # Build per-(repo_root, window_days) work plan: list of (is_current, as_of_ts, snap_offline, snap_dt)
+    plan_by_key: dict[tuple[Path, int], list[tuple[bool, int | None, bool, datetime]]] = {}
+    seen_targets: dict[tuple[Path, int], set[tuple[str, bool]]] = defaultdict(set)
+
+    def _add_target(root: Path, win_days: int, *, is_current: bool, as_of_ts: int | None, snap_offline: bool, snap_dt: datetime) -> None:
+        key = (root, int(win_days))
+        sig = (snap_dt.strftime("%Y-%m-%d"), bool(snap_offline))
+        if sig in seen_targets[key]:
+            return
+        seen_targets[key].add(sig)
+        plan_by_key.setdefault(key, []).append((is_current, as_of_ts, bool(snap_offline), snap_dt))
+
+    resolved_input_roots: list[Path] = []
     for raw_root in repo_roots:
         root = Path(raw_root).expanduser().resolve()
         if not (root / ".git").exists():
             errors.append({"repo": str(root), "error": "Not a Git repository"})
             continue
-        canonical_alias, aliases = _resolve_repo_aliases_for_root(root)
-        synced_repos.append(canonical_alias)
-
+        resolved_input_roots.append(root)
         for offset_days in offsets:
-            # Historical snapshots (>0d ago) default to offline so backfill doesn't spam GitHub API
             snap_offline = bool(offline or offset_days > 0)
             snap_dt = now_dt - timedelta(days=offset_days)
             as_of_ts = int(snap_dt.timestamp()) if offset_days > 0 else None
-            try:
-                sc = runner(root, window_days=window_days, offline=snap_offline, as_of_ts=as_of_ts)
-            except RuntimeError as exc:
-                errors.append({"repo": canonical_alias, "error": str(exc)})
-                continue
+            _add_target(
+                root,
+                window_days,
+                is_current=(offset_days == 0),
+                as_of_ts=as_of_ts,
+                snap_offline=snap_offline,
+                snap_dt=snap_dt,
+            )
 
+    if recompute_existing:
+        existing_rows = conn.execute(
+            """
+            SELECT DISTINCT repo_root, window_days, as_of_utc, as_of_date, offline
+            FROM repo_fault_snapshots
+            WHERE repo_root IS NOT NULL AND repo_root != ''
+            ORDER BY repo_root ASC, window_days ASC, as_of_date DESC
+            """
+        ).fetchall()
+        allowed_roots = set(resolved_input_roots)
+        for er in existing_rows:
+            er_root = Path(str(er["repo_root"])).expanduser().resolve()
+            if allowed_roots and er_root not in allowed_roots:
+                continue
+            if not (er_root / ".git").exists():
+                errors.append({"repo": str(er_root), "error": "Stored repo_root is no longer a Git repository"})
+                continue
+            er_dt = _parse_iso_utc(er["as_of_utc"]) or _parse_iso_utc(f"{er['as_of_date']}T12:00:00Z")
+            if er_dt is None:
+                continue
+            er_win = int(er["window_days"])
+            er_is_today = str(er["as_of_date"]) == today_date and not bool(er["offline"])
+            er_offline = bool(offline or er["offline"])
+            _add_target(
+                er_root,
+                er_win,
+                is_current=er_is_today,
+                as_of_ts=None if er_is_today else int(er_dt.timestamp()),
+                snap_offline=er_offline,
+                snap_dt=now_dt if er_is_today else er_dt,
+            )
+
+    for (root, eff_win_days), targets in plan_by_key.items():
+        canonical_alias, aliases = _resolve_repo_aliases_for_root(root)
+        synced_repos.append(canonical_alias)
+
+        # Single-pass series optimization (#48): reuse one Git hunk/tag/structural parse across timestamps
+        evaluated: list[tuple[bool, bool, datetime, dict[str, Any]]] = []
+        used_series = False
+        if len(targets) > 1 and (scorecard_series_fn is not None or scorecard_fn is None):
+            hist_offlines = {snap_off for is_cur, _ts, snap_off, _dt in targets if not is_cur}
+            if len(hist_offlines) <= 1:
+                hist_offline_flag = next(iter(hist_offlines), bool(offline))
+                cur_online_flag = any(is_cur and not snap_off for is_cur, _ts, snap_off, _dt in targets)
+                ts_list = [None if is_cur else ts for is_cur, ts, _off, _dt in targets]
+                try:
+                    series_fn = scorecard_series_fn or _invoke_rule0_scorecard_series
+                    series_out = series_fn(
+                        root,
+                        as_of_timestamps=ts_list,
+                        window_days=eff_win_days,
+                        offline=hist_offline_flag,
+                        current_online=cur_online_flag,
+                    )
+                except RuntimeError as exc:
+                    errors.append({"repo": canonical_alias, "error": str(exc)})
+                    continue
+                if series_out is not None and len(series_out) == len(targets):
+                    used_series = True
+                    series_batches_used += 1
+                    for (is_cur, _ts, snap_off, snap_dt), sc in zip(targets, series_out):
+                        evaluated.append((is_cur, snap_off, snap_dt, dict(sc)))
+
+        if not used_series:
+            for is_cur, as_of_ts, snap_off, snap_dt in targets:
+                try:
+                    sc = runner(root, window_days=eff_win_days, offline=snap_off, as_of_ts=as_of_ts)
+                except RuntimeError as exc:
+                    errors.append({"repo": canonical_alias, "error": str(exc)})
+                    continue
+                evaluated.append((is_cur, snap_off, snap_dt, dict(sc)))
+
+        for is_cur, snap_offline, snap_dt, sc in evaluated:
             fsa = sc.get("fault_slippage") or {}
             s1_bd = fsa.get("s1_breakdown") or {}
             s3_bd = fsa.get("s3_breakdown") or {}
             eff_as_of_utc = str(sc.get("as_of_utc") or snap_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
             eff_as_of_dt = _parse_iso_utc(eff_as_of_utc) or snap_dt
             as_of_date = eff_as_of_dt.strftime("%Y-%m-%d")
-            win_start_dt = eff_as_of_dt - timedelta(days=window_days)
+            win_start_dt = eff_as_of_dt - timedelta(days=eff_win_days)
 
             sess_agg = _aggregate_session_window_catches(
                 conn,
@@ -591,15 +772,16 @@ def sync_repo_fault_catches(
                     s4_post_main_72h_escapes, s5_prod_release_escapes, s5_observability,
                     left_shift_pre_main_pct, pre_prod_catch_pct,
                     escape_rate_per_10_features, defense_ladder_graduation_pct,
-                    friction_telemetry_enabled, details_json, ingested_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    friction_telemetry_enabled, taxonomy_version, rule0_version,
+                    details_json, ingested_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     canonical_alias,
                     str(root),
                     eff_as_of_utc,
                     as_of_date,
-                    int(window_days),
+                    int(eff_win_days),
                     1 if bool(sc.get("offline", snap_offline)) else 0,
                     s0,
                     s1_local,
@@ -623,14 +805,16 @@ def sync_repo_fault_catches(
                     fsa.get("escape_rate_per_10_features"),
                     fsa.get("defense_ladder_graduation_pct"),
                     friction_enabled,
+                    FAULT_TAXONOMY_VERSION,
+                    rule0_ver,
                     json.dumps(details, sort_keys=True),
                     now_iso,
                 ),
             )
             snapshots_upserted += 1
 
-            # On the current snapshot (offset 0), populate session_pr_faults joins
-            if offset_days == 0:
+            # On the current snapshot, populate session_pr_faults joins with author/integrator/observer role
+            if is_cur:
                 pr_links_upserted += _upsert_session_pr_faults(
                     conn,
                     canonical_alias=canonical_alias,
@@ -645,8 +829,37 @@ def sync_repo_fault_catches(
         "repos_synced": sorted(set(synced_repos)),
         "snapshots_upserted": snapshots_upserted,
         "pr_links_upserted": pr_links_upserted,
+        "series_batches_used": series_batches_used,
+        "taxonomy_version": FAULT_TAXONOMY_VERSION,
+        "rule0_version": rule0_ver,
         "errors": errors,
     }
+
+
+def _classify_session_pr_link_role(
+    *,
+    entry_role: str,
+    session_role: str,
+    task_type: str,
+    s3_train_catches: int,
+    session_pr_count: int,
+) -> str:
+    """Distinguish PR-authoring sessions (`author`) from `integrator` and `observer` links (#46)."""
+    er = entry_role.strip().lower()
+    if er == "author":
+        return "author"
+    sr = session_role.strip().lower()
+    tt = task_type.strip().lower()
+    if (
+        s3_train_catches > 0
+        or any(tok in sr for tok in ("train", "integrat", "merge"))
+        or tt in {"merge_train", "train_sweeper", "integrator"}
+    ):
+        return "integrator"
+    # Legacy pre-#46 rows without explicit per-entry role: credit dedicated single-PR impl workers only
+    if er == "" and tt in {"swarm_impl_worker", "impl_worker", "implementation"} and session_pr_count == 1:
+        return "author"
+    return "observer"
 
 
 def _upsert_session_pr_faults(
@@ -666,7 +879,7 @@ def _upsert_session_pr_faults(
 
     rows = conn.execute(
         """
-        SELECT conversation_id, repo_alias, model_family, effort_tier,
+        SELECT conversation_id, repo_alias, role, task_type, model_family, effort_tier,
                hook_deny_count, s1_gate_cmd_failures,
                s3_cold_audit_catches, s3_train_catches, pr_numbers_json
         FROM subagent_sessions
@@ -683,36 +896,45 @@ def _upsert_session_pr_faults(
             continue
         if not isinstance(prs, list):
             continue
-        for entry in prs:
-            if not isinstance(entry, Mapping):
-                continue
-            pr_num = entry.get("pr")
-            if not isinstance(pr_num, int) or pr_num <= 0:
-                continue
+        valid_entries = [e for e in prs if isinstance(e, Mapping) and isinstance(e.get("pr"), int) and int(e["pr"]) > 0]
+        session_pr_count = len(valid_entries)
+        sess_role = str(row["role"] or "")
+        sess_task = str(row["task_type"] or "")
+        s3_train = int(row["s3_train_catches"] or 0)
+        for entry in valid_entries:
+            pr_num = int(entry["pr"])
             slug = str(entry.get("repo") or "").strip().lower()
             slug_tail = slug.split("/", 1)[1] if "/" in slug else slug
             norm_tail = normalize_repo_alias(slug_tail) or slug_tail
             if slug not in aliases and slug_tail not in aliases and norm_tail not in aliases:
                 continue
+            link_role = _classify_session_pr_link_role(
+                entry_role=str(entry.get("role") or ""),
+                session_role=sess_role,
+                task_type=sess_task,
+                s3_train_catches=s3_train,
+                session_pr_count=session_pr_count,
+            )
             meta = pr_meta.get(pr_num)
             s2_ci = int(meta["ci_failures"]) if (meta and isinstance(meta.get("ci_failures"), int)) else None
             s3_cr = int(meta["changes_requested"]) if (meta and isinstance(meta.get("changes_requested"), int)) else None
             merged_at = str(meta.get("merged_at") or "") if meta else None
             s4_esc = 1 if pr_num in s4_escape_source_prs else 0
-            s3_sess = int(row["s3_cold_audit_catches"] or 0) + int(row["s3_train_catches"] or 0)
+            s3_sess = int(row["s3_cold_audit_catches"] or 0) + s3_train
             conn.execute(
                 """
                 INSERT OR REPLACE INTO session_pr_faults (
-                    conversation_id, repo_alias, pr_number, model_family, effort_tier,
+                    conversation_id, repo_alias, pr_number, link_role, model_family, effort_tier,
                     s1_session_hook_denies, s1_session_gate_cmd_failures,
                     s2_pr_ci_failures, s3_session_catches, s3_pr_changes_requested,
                     s4_post_main_escape, s5_prod_escape, merged_at_utc, ingested_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(row["conversation_id"]),
                     canonical_alias,
                     pr_num,
+                    link_role,
                     row["model_family"],
                     row["effort_tier"],
                     int(row["hook_deny_count"] or 0),
@@ -747,10 +969,14 @@ def build_fault_catch_summary(conn: sqlite3.Connection) -> dict[str, Any] | None
 
     latest_by_repo: dict[str, dict[str, Any]] = {}
     history_count_by_repo: dict[str, int] = defaultdict(int)
+    stale_taxonomy_snapshots = 0
     for row in snaps:
         rdict = dict(row)
         repo = str(rdict["repo_alias"])
         history_count_by_repo[repo] += 1
+        row_tax = str(rdict.get("taxonomy_version") or "1.0")
+        if row_tax != FAULT_TAXONOMY_VERSION:
+            stale_taxonomy_snapshots += 1
         if repo not in latest_by_repo:
             latest_by_repo[repo] = rdict
 
@@ -758,6 +984,7 @@ def build_fault_catch_summary(conn: sqlite3.Connection) -> dict[str, Any] | None
     tot_s0 = tot_s1 = tot_s2 = tot_s3 = tot_s4 = 0
     inst_s0 = inst_s1 = inst_s2 = inst_s3 = inst_s4 = inst_s5 = 0
     instrumented_repos = 0
+    stale_latest_repos: list[str] = []
     for repo in sorted(latest_by_repo):
         r = latest_by_repo[repo]
         s0 = int(r["s0_design_catches"] or 0)
@@ -768,6 +995,9 @@ def build_fault_catch_summary(conn: sqlite3.Connection) -> dict[str, Any] | None
         s5_obs = str(r.get("s5_observability") or "unmeasured")
         s5_raw = r["s5_prod_release_escapes"]
         s5_val: int | None = int(s5_raw) if (s5_obs != "unmeasured" and s5_raw is not None) else None
+        row_tax = str(r.get("taxonomy_version") or "1.0")
+        if row_tax != FAULT_TAXONOMY_VERSION:
+            stale_latest_repos.append(repo)
         tot_s0 += s0
         tot_s1 += s1
         tot_s2 += s2
@@ -788,6 +1018,8 @@ def build_fault_catch_summary(conn: sqlite3.Connection) -> dict[str, Any] | None
                 "window_days": int(r["window_days"]),
                 "offline": bool(r["offline"]),
                 "snapshots_stored": history_count_by_repo[repo],
+                "taxonomy_version": row_tax,
+                "rule0_version": r.get("rule0_version"),
                 "s0_design_catches": s0,
                 "s1_local_hook_blocks": int(r["s1_local_hook_blocks"] or 0),
                 "s1_transcript_hook_denies": int(r["s1_transcript_hook_denies"] or 0),
@@ -811,29 +1043,68 @@ def build_fault_catch_summary(conn: sqlite3.Connection) -> dict[str, Any] | None
     tot_pre_main = tot_s0 + tot_s1 + tot_s2 + tot_s3 + tot_s4 + inst_s5
     inst_total = inst_s0 + inst_s1 + inst_s2 + inst_s3 + inst_s4 + inst_s5
     by_model_pr: list[dict[str, Any]] = []
+    pr_link_role_counts: dict[str, int] = {"author": 0, "integrator": 0, "observer": 0}
     if "session_pr_faults" in tables:
-        mrows = conn.execute(
-            """
-            SELECT model_family, effort_tier,
-                   COUNT(*) AS n_links,
-                   COUNT(DISTINCT repo_alias || '#' || pr_number) AS distinct_prs,
-                   SUM(s1_session_hook_denies) AS s1_hook_denies,
-                   SUM(s1_session_gate_cmd_failures) AS s1_gate_cmds,
-                   SUM(COALESCE(s2_pr_ci_failures, 0)) AS s2_ci_fails,
-                   SUM(s3_session_catches + COALESCE(s3_pr_changes_requested, 0)) AS s3_catches,
-                   SUM(s4_post_main_escape) AS s4_escapes,
-                   SUM(s5_prod_escape) AS s5_escapes
-            FROM session_pr_faults
-            GROUP BY model_family, effort_tier
-            ORDER BY distinct_prs DESC, n_links DESC
-            """
-        ).fetchall()
+        pr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(session_pr_faults)").fetchall()}
+        has_link_role = "link_role" in pr_cols
+        if has_link_role:
+            for rrow in conn.execute("SELECT link_role, COUNT(*) AS n FROM session_pr_faults GROUP BY link_role").fetchall():
+                lr = str(rrow["link_role"] or "observer")
+                pr_link_role_counts[lr] = int(rrow["n"] or 0)
+            mrows = conn.execute(
+                """
+                SELECT model_family, effort_tier,
+                       COUNT(*) AS distinct_prs,
+                       SUM(n_links) AS n_links,
+                       SUM(s1_hook_denies) AS s1_hook_denies,
+                       SUM(s1_gate_cmds) AS s1_gate_cmds,
+                       SUM(s2_ci_fails) AS s2_ci_fails,
+                       SUM(s3_catches) AS s3_catches,
+                       SUM(s4_escape) AS s4_escapes,
+                       SUM(s5_escape) AS s5_escapes
+                FROM (
+                    SELECT model_family, effort_tier, repo_alias, pr_number,
+                           COUNT(*) AS n_links,
+                           SUM(s1_session_hook_denies) AS s1_hook_denies,
+                           SUM(s1_session_gate_cmd_failures) AS s1_gate_cmds,
+                           MAX(COALESCE(s2_pr_ci_failures, 0)) AS s2_ci_fails,
+                           SUM(s3_session_catches) + MAX(COALESCE(s3_pr_changes_requested, 0)) AS s3_catches,
+                           MAX(s4_post_main_escape) AS s4_escape,
+                           MAX(s5_prod_escape) AS s5_escape
+                    FROM session_pr_faults
+                    WHERE link_role = 'author'
+                    GROUP BY model_family, effort_tier, repo_alias, pr_number
+                )
+                GROUP BY model_family, effort_tier
+                ORDER BY distinct_prs DESC, n_links DESC
+                """
+            ).fetchall()
+        else:
+            mrows = conn.execute(
+                """
+                SELECT model_family, effort_tier,
+                       COUNT(*) AS n_links,
+                       COUNT(DISTINCT repo_alias || '#' || pr_number) AS distinct_prs,
+                       SUM(s1_session_hook_denies) AS s1_hook_denies,
+                       SUM(s1_session_gate_cmd_failures) AS s1_gate_cmds,
+                       SUM(COALESCE(s2_pr_ci_failures, 0)) AS s2_ci_fails,
+                       SUM(s3_session_catches + COALESCE(s3_pr_changes_requested, 0)) AS s3_catches,
+                       SUM(s4_post_main_escape) AS s4_escapes,
+                       SUM(s5_prod_escape) AS s5_escapes
+                FROM session_pr_faults
+                GROUP BY model_family, effort_tier
+                ORDER BY distinct_prs DESC, n_links DESC
+                """
+            ).fetchall()
         for mr in mrows:
             by_model_pr.append(dict(mr))
 
     return {
         "total_snapshots": len(snaps),
         "repos_tracked": len(latest_rows),
+        "current_taxonomy_version": FAULT_TAXONOMY_VERSION,
+        "stale_taxonomy_snapshots": stale_taxonomy_snapshots,
+        "stale_latest_repos": stale_latest_repos,
         "aggregate": {
             "s0_design_catches": tot_s0,
             "s1_reconciled_total": tot_s1,
@@ -848,6 +1119,7 @@ def build_fault_catch_summary(conn: sqlite3.Connection) -> dict[str, Any] | None
             else None,
         },
         "latest_by_repo": latest_rows,
+        "pr_link_role_counts": pr_link_role_counts,
         "by_model_effort_pr_links": by_model_pr,
     }
 
@@ -863,21 +1135,32 @@ def render_fault_catch_markdown(summary: Mapping[str, Any] | None) -> list[str]:
         if agg.get("s5_prod_release_escapes") is not None
         else "n/a (unmeasured)"
     )
+    stale_n = int(summary.get("stale_taxonomy_snapshots") or 0)
+    cur_tax = str(summary.get("current_taxonomy_version") or FAULT_TAXONOMY_VERSION)
     lines: list[str] = [
         "",
         "## Fault Slippage & Catch Rates Across Stages (S0–S5, Optional Opt-In)",
         "",
         f"- **Tracked Repos:** `{summary.get('repos_tracked', 0)}` (`{summary.get('total_snapshots', 0)}` snapshots stored; "
-        f"`{agg.get('s5_instrumented_repos', 0)}` S5-instrumented)",
+        f"`{agg.get('s5_instrumented_repos', 0)}` S5-instrumented; taxonomy `v{cur_tax}`)",
         f"- **Aggregate Pre-Main Catch Rate (S0–S3 / Total):** `{agg.get('left_shift_pre_main_pct')}%` | "
         f"**Pre-Prod Catch Rate (S5-Instrumented Repos Only):** `{agg_pp}`",
         f"- **Totals:** S0=`{agg.get('s0_design_catches', 0)}`, S1(rec)=`{agg.get('s1_reconciled_total', 0)}`, "
         f"S2=`{agg.get('s2_pr_ci_catches', 0)}`, S3(rec)=`{agg.get('s3_reconciled_total', 0)}`, "
         f"S4=`{agg.get('s4_post_main_72h_escapes', 0)}`, S5=`{agg_s5}`",
-        "",
-        "| Repo | As-Of | Win | S0 | S1 (fric/tx/rec) | S2 (CI) | S3 (rec) | S4 (main) | S5 (prod) | Pre-Main % | Pre-Prod % | Snaps |",
-        "| :--- | :--- | ---: | ---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |",
     ]
+    if stale_n > 0:
+        lines.append(
+            f"- **⚠️ Stale Taxonomy:** `{stale_n}` stored snapshot(s) predate taxonomy `v{cur_tax}` — "
+            "run `poweruser fault-sync --recompute-existing` to refresh."
+        )
+    lines.extend(
+        [
+            "",
+            "| Repo | As-Of | Win | S0 | S1 (fric/tx/rec) | S2 (CI) | S3 (rec) | S4 (main) | S5 (prod) | Pre-Main % | Pre-Prod % | Snaps |",
+            "| :--- | :--- | ---: | ---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |",
+        ]
+    )
     for r in summary.get("latest_by_repo") or ():
         s2_s = str(r["s2_pr_ci_catches"]) if r["s2_pr_ci_catches"] is not None else "n/a"
         s5_obs = str(r.get("s5_observability") or "unmeasured")
@@ -898,13 +1181,18 @@ def render_fault_catch_markdown(summary: Mapping[str, Any] | None) -> list[str]:
         )
 
     m_links = summary.get("by_model_effort_pr_links") or []
+    role_counts = summary.get("pr_link_role_counts") or {}
     if m_links:
         lines.extend(
             [
                 "",
-                "### Session-to-PR Fault Attribution by Model / Effort",
+                "### Session-to-PR Fault Attribution by Model / Effort (Author Sessions Only)",
                 "",
-                "| Model | Effort | Distinct PRs | Links | S1 Hook | S1 Gate Cmd | S2 CI Fail | S3 Pre-Main | S4 Escapes |",
+                f"_Link provenance: author=`{role_counts.get('author', 0)}`, "
+                f"integrator=`{role_counts.get('integrator', 0)}` (excluded from model escapes), "
+                f"observer=`{role_counts.get('observer', 0)}` (excluded from model escapes)._",
+                "",
+                "| Model | Effort | Authored PRs | Author Links | S1 Hook | S1 Gate Cmd | S2 CI Fail | S3 Pre-Main | S4 Escapes |",
                 "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
@@ -949,6 +1237,11 @@ def add_fault_sync_args(parser: argparse.ArgumentParser, *, for_sync_cmd: bool =
         help="Historical backfill horizon in days (0 = current snapshot only)",
     )
     parser.add_argument("--step-days", type=int, default=7, help="Historical backfill step in days (default: 7)")
+    parser.add_argument(
+        "--recompute-existing",
+        action="store_true",
+        help="Recompute existing stored snapshots in SQLite under the current fault taxonomy version",
+    )
     parser.add_argument("--offline", action="store_true", help="Skip GitHub API enrichment (local Git + friction only)")
 
 
@@ -979,6 +1272,7 @@ def run_fault_sync_from_args(
             offline=bool(getattr(args, "offline", False)),
             backfill_days=int(getattr(args, "backfill_days", 0)),
             step_days=int(getattr(args, "step_days", 7)),
+            recompute_existing=bool(getattr(args, "recompute_existing", False)),
         )
     finally:
         conn.close()
