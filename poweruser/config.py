@@ -45,6 +45,12 @@ class QueueConfig:
     local_queue_relpath: str = ".agents/local_queue.jsonl"
     tracker_module: str | None = None
     enforce_issue_claim_on_push: bool = False
+    watch_poll_interval_seconds: int = 60
+    watch_max_context_tokens: int = 200_000
+    watch_max_waves: int = 10
+    watch_min_quota_pct: float = 5.0
+    stale_claim_max_age_hours: float = 4.0
+    preempt_labels: tuple[str, ...] = ("priority:p0-prod", "priority:high")
 
 
 @dataclass(frozen=True)
@@ -208,6 +214,26 @@ def _require_int(raw: Any, field_name: str, default: int, *, minimum: int = 0) -
     return raw
 
 
+def _require_float(
+    raw: Any,
+    field_name: str,
+    default: float,
+    *,
+    minimum: float = 0.0,
+    maximum: float | None = None,
+) -> float:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigError(f"{field_name} must be a finite number, got {type(raw).__name__}")
+    val = float(raw)
+    if val != val or val in (float("inf"), float("-inf")):
+        raise ConfigError(f"{field_name} must be finite, got {raw!r}")
+    if val < minimum or (maximum is not None and val > maximum):
+        raise ConfigError(f"{field_name} out of range: {raw!r}")
+    return val
+
+
 def _validate_pr_refspec_template(raw: Any) -> str:
     if raw is None:
         return "pull/{pr}/head"
@@ -250,6 +276,22 @@ def _parse_queue(raw: Mapping[str, Any]) -> QueueConfig:
         enforce_issue_claim_on_push=_require_bool(
             raw.get("enforce_issue_claim_on_push"), "queue.enforce_issue_claim_on_push", False
         ),
+        watch_poll_interval_seconds=_require_int(
+            raw.get("watch_poll_interval_seconds"), "queue.watch_poll_interval_seconds", 60, minimum=5
+        ),
+        watch_max_context_tokens=_require_int(
+            raw.get("watch_max_context_tokens"), "queue.watch_max_context_tokens", 200_000, minimum=0
+        ),
+        watch_max_waves=_require_int(
+            raw.get("watch_max_waves"), "queue.watch_max_waves", 10, minimum=0
+        ),
+        watch_min_quota_pct=_require_float(
+            raw.get("watch_min_quota_pct"), "queue.watch_min_quota_pct", 5.0, minimum=0.0, maximum=100.0
+        ),
+        stale_claim_max_age_hours=_require_float(
+            raw.get("stale_claim_max_age_hours"), "queue.stale_claim_max_age_hours", 4.0, minimum=0.05
+        ),
+        preempt_labels=_as_str_tuple(raw.get("preempt_labels"), ("priority:p0-prod", "priority:high")),
     )
 
 
