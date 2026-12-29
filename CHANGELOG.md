@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.12 (2026-12-29)
+
+Drop-in patch release adding strictly opt-in S0–S5 fault-catch telemetry, S1/S3 reconciliation, session-to-PR joins, and historical backfill (`poweruser fault-sync`, `subagent-sync --with-fault-catches`, `#42`, PR #44) plus the zero-token-burn reactive queue poller (`poweruser queue wait-next`), stale-claim auditor (`poweruser queue audit-stale`), and configurable context/quota governors (`#43`, PR #45).
+
+### Added
+- **Opt-In S0–S5 Fault-Catch Telemetry, Reconciliation & Backfill (`poweruser/_subagent_faults.py`, `poweruser/subagent_stats.py`, `poweruser/config.py`, `poweruser/train.py`, `poweruser/cli.py`, `tests/test_subagent_faults.py` — PR #44, closes #42):**
+  - Added `subagent_stats.log_fault_catches: bool = False` (strictly off by default) and `fault_catch_repos`, local transcript PR/S1/S3 signal extraction (zero network calls), idempotent `repo_fault_snapshots` + `session_pr_faults` SQLite tables with fail-closed `s5_observability`, S1/S3 reconciliation without double-counting, `poweruser fault-sync`, and opt-in S3 train failure friction logging.
+- **Zero-Burn Reactive Queue Poller, Stale-Claim Auditor & Configurable Governors (`poweruser/_queue_watch.py`, `poweruser/queue.py`, `poweruser/config.py`, `standards/WORK_QUEUE_AND_TRAIN.md`, `adapters/antigravity/skills/start-sdlc-session/SKILL.md`, `tests/test_queue_watch.py` — PR #45, closes #43):**
+  - Added `poweruser queue wait-next` (zero-LLM-token background long-poll waking on `claimable_now`, `needs_spec`, `--watch-prs`, or `preempt_labels`) and `poweruser queue audit-stale [--max-age-hours H] [--release]` (protecting active local Git worktrees).
+  - Added configurable governors in `QueueConfig` + CLI overrides: `watch_max_context_tokens` (default `200,000`), `watch_min_quota_pct` (default `5.0%`), `watch_max_waves` (default `10`), `watch_poll_interval_seconds` (default `60`), and `stale_claim_max_age_hours` (default `4.0`).
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.11` → `0.2.12`):** Zero breaking CLI, SQLite schema, or config changes. `subagent_stats.log_fault_catches` defaults to `false`; existing SQLite databases auto-migrate idempotently on first open.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.13" "rule0-sdid==0.14.3" "rule0-poweruser==0.2.12"`.
+
 ## 0.2.11 (2026-12-29)
 
 Drop-in patch release adding agent vs. CLI vs. `rule0`-ecosystem execution-time breakdown telemetry to `poweruser subagent-stats` (`poweruser/_subagent_timing.py`, PR #40) and updating multi-worker SDLC orchestration standards for multi-car worktrain batching, parallel PR CI + warm-worker Cold-Audit fix loops, and evidence-backed advisory tab rollover (PR #41).
