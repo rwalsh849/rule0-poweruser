@@ -110,8 +110,6 @@ CREATE INDEX IF NOT EXISTS idx_session_pr_faults_repo_pr
     ON session_pr_faults(repo_alias, pr_number);
 CREATE INDEX IF NOT EXISTS idx_session_pr_faults_model
     ON session_pr_faults(model_family, effort_tier);
-CREATE INDEX IF NOT EXISTS idx_session_pr_faults_role
-    ON session_pr_faults(link_role, model_family, effort_tier);
 """
 
 _PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)\b")

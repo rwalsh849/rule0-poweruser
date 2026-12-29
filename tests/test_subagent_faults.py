@@ -433,24 +433,60 @@ class TestSubagentFaultCatchTelemetry(unittest.TestCase):
                 encoding="utf-8",
             )
             db_path = td_path / "stale_stats.sqlite"
-            conn = ss.open_db(db_path)
+            # First simulate a true pre-#46/#47 legacy DB missing taxonomy_version, rule0_version, and link_role
+            import sqlite3 as _sqlite3
+
+            raw_conn = _sqlite3.connect(str(db_path))
             try:
-                # Seed a stale v1.0 snapshot row
-                conn.execute(
+                raw_conn.executescript(
+                    """
+                    CREATE TABLE repo_fault_snapshots (
+                        repo_alias TEXT NOT NULL, repo_root TEXT, as_of_utc TEXT NOT NULL,
+                        as_of_date TEXT NOT NULL, window_days INTEGER NOT NULL, offline INTEGER NOT NULL DEFAULT 0,
+                        s0_design_catches INTEGER NOT NULL DEFAULT 0, s1_local_hook_blocks INTEGER NOT NULL DEFAULT 0,
+                        s1_friction_pre_tool_use INTEGER NOT NULL DEFAULT 0, s1_transcript_hook_denies INTEGER NOT NULL DEFAULT 0,
+                        s1_transcript_gate_cmd_failures INTEGER NOT NULL DEFAULT 0, s1_reconciled_total INTEGER NOT NULL DEFAULT 0,
+                        s2_pr_ci_catches INTEGER, s3_pre_main_catches INTEGER NOT NULL DEFAULT 0,
+                        s3_review_pack_failures INTEGER NOT NULL DEFAULT 0, s3_cold_audit_catches INTEGER NOT NULL DEFAULT 0,
+                        s3_train_failures INTEGER NOT NULL DEFAULT 0, s3_pr_changes_requested INTEGER,
+                        s3_transcript_catches INTEGER NOT NULL DEFAULT 0, s3_reconciled_total INTEGER NOT NULL DEFAULT 0,
+                        s4_post_main_72h_escapes INTEGER NOT NULL DEFAULT 0, s5_prod_release_escapes INTEGER,
+                        s5_observability TEXT NOT NULL DEFAULT 'unmeasured', left_shift_pre_main_pct REAL,
+                        pre_prod_catch_pct REAL, escape_rate_per_10_features REAL, defense_ladder_graduation_pct REAL,
+                        friction_telemetry_enabled INTEGER NOT NULL DEFAULT 0, details_json TEXT NOT NULL DEFAULT '{}',
+                        ingested_at_utc TEXT NOT NULL,
+                        PRIMARY KEY (repo_alias, as_of_date, window_days, offline)
+                    );
+                    CREATE TABLE session_pr_faults (
+                        conversation_id TEXT NOT NULL, repo_alias TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                        model_family TEXT, effort_tier TEXT, s1_session_hook_denies INTEGER NOT NULL DEFAULT 0,
+                        s1_session_gate_cmd_failures INTEGER NOT NULL DEFAULT 0, s2_pr_ci_failures INTEGER,
+                        s3_session_catches INTEGER NOT NULL DEFAULT 0, s3_pr_changes_requested INTEGER,
+                        s4_post_main_escape INTEGER NOT NULL DEFAULT 0, s5_prod_escape INTEGER NOT NULL DEFAULT 0,
+                        merged_at_utc TEXT, ingested_at_utc TEXT NOT NULL,
+                        PRIMARY KEY (conversation_id, repo_alias, pr_number)
+                    );
+                    """
+                )
+                raw_conn.execute(
                     """
                     INSERT INTO repo_fault_snapshots (
                         repo_alias, repo_root, as_of_utc, as_of_date, window_days, offline,
                         s0_design_catches, s1_local_hook_blocks, s1_reconciled_total,
                         s3_pre_main_catches, s3_reconciled_total, s4_post_main_72h_escapes,
-                        s5_observability, taxonomy_version, ingested_at_utc
+                        s5_observability, ingested_at_utc
                     ) VALUES ('demo_repo', ?, '2026-12-20T09:00:00Z', '2026-12-20', 30, 1,
-                              99, 10, 10, 0, 0, 0, 'unmeasured', '1.0', '2026-12-20T09:05:00Z')
+                              99, 10, 10, 0, 0, 0, 'unmeasured', '2026-12-20T09:05:00Z')
                     """,
                     (str(repo_dir),),
                 )
-                conn.commit()
+                raw_conn.commit()
             finally:
-                conn.close()
+                raw_conn.close()
+
+            # Opening via open_db() must migrate legacy tables idempotently (no OperationalError on link_role)
+            conn = ss.open_db(db_path)
+            conn.close()
 
             # Read-only report flags the stale v1.0 snapshot
             rep_before = ss.generate_report(db_path)
