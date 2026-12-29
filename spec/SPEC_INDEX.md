@@ -57,5 +57,6 @@
 | `issue` | `rwalsh849/rule0-poweruser#29` | CAP-003 | - |
 | `issue` | `rwalsh849/rule0-poweruser#32` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-poweruser#37` | CAP-004 | - |
+| `issue` | `rwalsh849/rule0-poweruser#42` | CAP-004 | - |
 | `issue` | `rwalsh849/rule0-poweruser#43` | CAP-002 | - |
 | `issue` | `rwalsh849/rule0-poweruser#9` | CAP-004, CAP-005 | - |
