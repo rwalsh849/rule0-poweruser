@@ -9,10 +9,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -27,6 +29,8 @@ DEFAULT_WATCH_MAX_WAVES: int = 10
 DEFAULT_WATCH_MIN_QUOTA_PCT: float = 5.0
 DEFAULT_STALE_CLAIM_MAX_AGE_HOURS: float = 4.0
 DEFAULT_PREEMPT_LABELS: tuple[str, ...] = ("priority:p0-prod", "priority:high")
+WAVE_CHECKPOINT_SCHEMA_VERSION: str = "1.0"
+DEFAULT_WAVE_CHECKPOINT_FILENAME: str = "poweruser_wave_state.json"
 
 _ACTIVE_IN_PROGRESS_PREFIX = "in-progress:"
 _PR_OR_TRAIN_LABELS = frozenset({"pr-open:local", "pr-open:cloud", "pr-open:remote", "integrated:train"})
@@ -316,6 +320,147 @@ def _fetch_open_prs_for_train(slug: str, base_branch: str) -> list[dict[str, Any
     return out
 
 
+def _resolve_git_common_dir(repo_dir: Path) -> Path | None:
+    """Resolve the shared `.git` common directory for a repo/worktree (best-effort)."""
+    root = repo_dir.expanduser().resolve()
+    if not (root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sys.stderr.write(f"WARNING: git rev-parse --git-common-dir failed in {root}: {exc}\n")
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    raw = Path(proc.stdout.strip())
+    return (root / raw).resolve() if not raw.is_absolute() else raw.resolve()
+
+
+def resolve_wave_checkpoint_path(repo_dir: Path, checkpoint_path: str | Path | None = None) -> Path:
+    """Resolve a safe, non-symlinked wave-checkpoint JSON path (default `<common_gitdir>/poweruser_wave_state.json`)."""
+    root = repo_dir.expanduser().resolve()
+    if checkpoint_path is None or str(checkpoint_path).strip().lower() == "auto":
+        common_git = _resolve_git_common_dir(root)
+        if common_git is None:
+            raise ValueError(
+                f"Cannot resolve default wave checkpoint path outside a Git repository ({root}); "
+                "pass an explicit repo-relative --checkpoint-path."
+            )
+        target = common_git / DEFAULT_WAVE_CHECKPOINT_FILENAME
+        if target.is_symlink():
+            raise ValueError(f"Refusing symlinked wave checkpoint path: {target}")
+        return target
+
+    raw_s = str(checkpoint_path).strip()
+    if not raw_s:
+        raise ValueError("checkpoint_path must not be empty")
+    raw_p = Path(raw_s)
+    if ".." in raw_p.parts:
+        raise ValueError(f"Refusing path traversal in checkpoint_path: {raw_s!r}")
+    candidate = raw_p if raw_p.is_absolute() else (root / raw_p)
+    # Check symlink components inside repo_dir before resolving
+    check_cursor = root
+    try:
+        rel_parts = candidate.relative_to(root).parts if candidate.is_absolute() else raw_p.parts
+    except ValueError as exc:
+        raise ValueError(f"Refusing checkpoint_path outside repository root {root}: {raw_s!r}") from exc
+    for part in rel_parts:
+        check_cursor = check_cursor / part
+        if check_cursor.is_symlink():
+            raise ValueError(f"Refusing symlink component in checkpoint_path: {check_cursor}")
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Refusing checkpoint_path outside repository root {root}: {raw_s!r}") from exc
+    return resolved
+
+
+def load_wave_checkpoint(path: Path) -> dict[str, Any] | None:
+    """Load an existing mid-wave checkpoint JSON file fail-closed (returns None when absent)."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to read symlinked wave checkpoint: {path}")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError(f"Wave checkpoint path is not a regular file: {path}")
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed or unreadable wave checkpoint {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Wave checkpoint {path} must contain a JSON object")
+    waves = _require_non_negative_int(parsed.get("waves_completed", 0), "checkpoint.waves_completed")
+    raw_prs = parsed.get("active_prs") or []
+    if not isinstance(raw_prs, list):
+        raise ValueError(f"Wave checkpoint {path} field 'active_prs' must be a list")
+    active_prs = sorted({int(x) for x in raw_prs if isinstance(x, int) and not isinstance(x, bool) and x > 0})
+    return {
+        "schema_version": str(parsed.get("schema_version") or WAVE_CHECKPOINT_SCHEMA_VERSION),
+        "updated_at_utc": parsed.get("updated_at_utc"),
+        "waves_completed": waves,
+        "active_prs": active_prs,
+        "last_event": str(parsed.get("last_event") or ""),
+        "last_governor_action": str(parsed.get("last_governor_action") or "continue"),
+        "watch_args": dict(parsed.get("watch_args") or {}) if isinstance(parsed.get("watch_args"), Mapping) else {},
+    }
+
+
+def save_wave_checkpoint(
+    path: Path,
+    *,
+    waves_completed: int = 0,
+    active_prs: Sequence[int] = (),
+    last_event: str = "",
+    last_governor_action: str = "continue",
+    watch_args: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Atomically write a mid-wave checkpoint JSON file (fail-closed on symlinks/invalid fields)."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write symlinked wave checkpoint: {path}")
+    eff_waves = _require_non_negative_int(waves_completed, "waves_completed")
+    clean_prs = sorted({int(x) for x in active_prs if isinstance(x, int) and not isinstance(x, bool) and x > 0})
+    payload: dict[str, Any] = {
+        "schema_version": WAVE_CHECKPOINT_SCHEMA_VERSION,
+        "updated_at_utc": datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "waves_completed": eff_waves,
+        "active_prs": clean_prs,
+        "last_event": str(last_event or ""),
+        "last_governor_action": str(last_governor_action or "continue"),
+        "watch_args": dict(watch_args) if watch_args is not None else {},
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".wave_ckpt_", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    return {"checkpoint_path": str(path), "checkpoint": payload}
+
+
+def clear_wave_checkpoint(path: Path) -> dict[str, Any]:
+    """Remove an existing wave-checkpoint file safely (refuses symlinks)."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to delete symlinked wave checkpoint: {path}")
+    existed = path.exists()
+    if existed:
+        path.unlink()
+    return {"cleared": existed, "checkpoint_path": str(path)}
+
+
 def wait_for_next_work(
     *,
     list_queue_fn: Callable[[], dict[str, Any]],
@@ -330,10 +475,12 @@ def wait_for_next_work(
     max_waves: int | None = None,
     min_quota_pct: float | None = None,
     current_context_tokens: int | None = None,
-    waves_completed: int = 0,
+    waves_completed: int | None = None,
     remaining_quota_pct: float | None = None,
     prs_ahead_of_main: int | None = None,
     stale_audit_fn: Callable[[], dict[str, Any]] | None = None,
+    checkpoint_file: Path | None = None,
+    checkpoint_watch_args: Mapping[str, Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
@@ -346,23 +493,48 @@ def wait_for_next_work(
         raise ValueError(f"interval_seconds must be >= 1, got {eff_interval!r}")
     eff_timeout = _require_non_negative_int(timeout_seconds, "timeout_seconds")
 
+    existing_ckpt = load_wave_checkpoint(checkpoint_file) if checkpoint_file is not None else None
+    eff_waves = (
+        int(existing_ckpt["waves_completed"])
+        if (waves_completed is None and existing_ckpt is not None)
+        else (0 if waves_completed is None else waves_completed)
+    )
+    existing_prs: list[int] = list(existing_ckpt["active_prs"]) if existing_ckpt is not None else []
+
+    def _persist_ckpt(event_name: str, gov_action: str, prs: Sequence[int] | None = None) -> dict[str, Any] | None:
+        if checkpoint_file is None:
+            return None
+        saved = save_wave_checkpoint(
+            checkpoint_file,
+            waves_completed=eff_waves,
+            active_prs=existing_prs if prs is None else prs,
+            last_event=event_name,
+            last_governor_action=gov_action,
+            watch_args=checkpoint_watch_args,
+        )
+        return saved
+
     governor = evaluate_watch_governors(
         cfg,
         max_context_tokens=max_context_tokens,
         max_waves=max_waves,
         min_quota_pct=min_quota_pct,
         current_context_tokens=current_context_tokens,
-        waves_completed=waves_completed,
+        waves_completed=eff_waves,
         remaining_quota_pct=remaining_quota_pct,
         prs_ahead_of_main=prs_ahead_of_main,
     )
     if not governor["allow_rearm"]:
-        return {
+        out_stop: dict[str, Any] = {
             "event": "governor_stop",
             "polls": 0,
             "elapsed_seconds": 0.0,
             "governor": governor,
         }
+        saved = _persist_ckpt("governor_stop", str(governor["action"]))
+        if saved is not None:
+            out_stop.update(saved)
+        return out_stop
 
     ignored = {str(x).strip() for x in ignore_issues if str(x).strip()}
     preempt_set = {lbl.lower() for lbl in cfg.queue.preempt_labels}
@@ -412,6 +584,15 @@ def wait_for_next_work(
             }
             if stale_audit_fn is not None:
                 out["stale_audit"] = stale_audit_fn()
+            pr_nums = sorted(
+                {
+                    *existing_prs,
+                    *(int(p["number"]) for p in open_prs if isinstance(p.get("number"), int)),
+                }
+            )
+            saved = _persist_ckpt("work_available", str(governor["action"]), prs=pr_nums)
+            if saved is not None:
+                out.update(saved)
             return out
 
         elapsed = max(0.0, monotonic_fn() - start_t)
@@ -426,14 +607,119 @@ def wait_for_next_work(
             }
             if stale_audit_fn is not None:
                 out_to["stale_audit"] = stale_audit_fn()
+            saved = _persist_ckpt("timeout", str(governor["action"]))
+            if saved is not None:
+                out_to.update(saved)
             return out_to
 
         remaining = eff_timeout - elapsed
         sleep_fn(min(float(eff_interval), max(0.0, remaining)))
 
 
+def run_revive_check(
+    *,
+    list_queue_fn: Callable[[], dict[str, Any]],
+    tracker: Any,
+    cfg: ProjectConfig,
+    repo_dir: Path,
+    checkpoint_file: Path | None = None,
+    include_needs_spec: bool = True,
+    watch_prs: bool = False,
+    open_prs_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    max_context_tokens: int | None = None,
+    max_waves: int | None = None,
+    min_quota_pct: float | None = None,
+    current_context_tokens: int | None = None,
+    waves_completed: int | None = None,
+    remaining_quota_pct: float | None = None,
+    prs_ahead_of_main: int | None = None,
+    max_age_hours: float | None = None,
+    release_stale: bool = False,
+    worktree_branches_fn: Callable[[Path], set[str]] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed crash-revival preflight for outer `launchd`/`cron`/`/schedule` supervisors (#49)."""
+    ckpt = load_wave_checkpoint(checkpoint_file) if checkpoint_file is not None else None
+    eff_waves = (
+        int(ckpt["waves_completed"])
+        if (waves_completed is None and ckpt is not None)
+        else (0 if waves_completed is None else waves_completed)
+    )
+    governor = evaluate_watch_governors(
+        cfg,
+        max_context_tokens=max_context_tokens,
+        max_waves=max_waves,
+        min_quota_pct=min_quota_pct,
+        current_context_tokens=current_context_tokens,
+        waves_completed=eff_waves,
+        remaining_quota_pct=remaining_quota_pct,
+        prs_ahead_of_main=prs_ahead_of_main,
+    )
+    stale_audit = audit_stale_claims(
+        tracker,
+        cfg,
+        repo_dir=repo_dir,
+        max_age_hours=max_age_hours,
+        release=release_stale,
+        worktree_branches_fn=worktree_branches_fn,
+    )
+    q = list_queue_fn()
+    claimable = list(q.get("claimable_now") or ())
+    needs_spec = list(q.get("needs_spec") or ()) if include_needs_spec else []
+    preempt_set = {lbl.lower() for lbl in cfg.queue.preempt_labels}
+    preempt_items = [
+        item
+        for item in (*claimable, *needs_spec)
+        if any(str(lbl).lower() in preempt_set for lbl in (item.get("labels") or ()))
+    ]
+    open_prs = open_prs_fn() if (watch_prs and open_prs_fn is not None) else []
+    active_ckpt_prs = list(ckpt["active_prs"]) if ckpt is not None else []
+
+    reasons: list[str] = []
+    if not governor["allow_rearm"]:
+        decision = "governor_stop"
+        reasons.extend(governor["reasons"])
+    elif claimable or needs_spec or open_prs or active_ckpt_prs:
+        decision = "revive"
+        if preempt_items:
+            reasons.append(f"{len(preempt_items)} preempt-priority issue(s) waiting.")
+        if claimable:
+            reasons.append(f"{len(claimable)} claimable issue(s) ready in queue.")
+        if needs_spec:
+            reasons.append(f"{len(needs_spec)} Stage-1 needs_spec issue(s) ready for design intake.")
+        if open_prs:
+            reasons.append(f"{len(open_prs)} non-draft PR(s) awaiting integration train sweep.")
+        if active_ckpt_prs:
+            reasons.append(f"Mid-wave checkpoint tracks {len(active_ckpt_prs)} active PR(s): {active_ckpt_prs}.")
+    else:
+        decision = "idle"
+        reasons.append("No claimable work, spec intake, open train PRs, or active checkpoint PRs.")
+
+    cmd_parts = ["poweruser", "queue", "wait-next", "--repo-dir", str(repo_dir)]
+    if watch_prs:
+        cmd_parts.append("--watch-prs")
+    if checkpoint_file is not None:
+        cmd_parts.extend(["--checkpoint-path", "auto"])
+
+    return {
+        "decision": decision,
+        "reasons": reasons,
+        "governor": governor,
+        "checkpoint_path": str(checkpoint_file) if checkpoint_file is not None else None,
+        "checkpoint": ckpt,
+        "stale_audit": stale_audit,
+        "work_summary": {
+            "claimable_now_count": len(claimable),
+            "needs_spec_count": len(needs_spec),
+            "preempt_count": len(preempt_items),
+            "open_prs_for_train_count": len(open_prs),
+            "active_checkpoint_prs": active_ckpt_prs,
+        },
+        "recommended_command": " ".join(cmd_parts),
+    }
+
+
 def register_watch_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register `wait-next` and `audit-stale` subcommands on `poweruser queue`."""
+    """Register `wait-next`, `audit-stale`, `wave-checkpoint`, and `revive-check` on `poweruser queue`."""
     p_wait = sub.add_parser(
         "wait-next",
         help="Zero-token-burn reactive long-poll waiting for claimable work, spec intake, or train PRs",
@@ -448,10 +734,15 @@ def register_watch_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentP
     p_wait.add_argument("--max-waves", type=int, default=None, help="Override max waves before rollover (default: config/10; 0=off)")
     p_wait.add_argument("--min-quota-pct", type=float, default=None, help="Override low-quota coding pause floor %% (default: config/5.0)")
     p_wait.add_argument("--current-context-tokens", type=int, default=None, help="Current session context tokens for rollover check")
-    p_wait.add_argument("--waves-completed", type=int, default=0, help="Waves completed in this session (default: 0)")
+    p_wait.add_argument("--waves-completed", type=int, default=None, help="Waves completed in this session (default: checkpoint or 0)")
     p_wait.add_argument("--remaining-quota-pct", type=float, default=None, help="Current remaining model quota %% for pause check")
     p_wait.add_argument("--prs-ahead-of-main", type=int, default=None, help="Current PRs ahead of main on integration train")
     p_wait.add_argument("--include-stale-audit", action="store_true", help="Attach stale-claim audit summary to wakeup payload")
+    p_wait.add_argument(
+        "--checkpoint-path",
+        default=None,
+        help="Opt-in mid-wave checkpoint path ('auto' = <common_gitdir>/poweruser_wave_state.json, or repo-relative path)",
+    )
 
     p_stale = sub.add_parser(
         "audit-stale",
@@ -459,6 +750,44 @@ def register_watch_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentP
     )
     p_stale.add_argument("--max-age-hours", type=float, default=None, help="Staleness threshold in hours (default: config/4.0)")
     p_stale.add_argument("--release", action="store_true", help="Actively release stale claims that have no active local worktree")
+
+    p_ckpt = sub.add_parser(
+        "wave-checkpoint",
+        help="Show, save, or clear opt-in mid-wave state checkpoint for crash-resilient session revival",
+    )
+    p_ckpt.add_argument(
+        "--checkpoint-path",
+        default="auto",
+        help="Checkpoint path ('auto' = <common_gitdir>/poweruser_wave_state.json, or repo-relative path)",
+    )
+    p_ckpt.add_argument("--save", action="store_true", help="Write/update checkpoint fields atomically")
+    p_ckpt.add_argument("--clear", action="store_true", help="Delete the checkpoint file")
+    p_ckpt.add_argument("--waves-completed", type=int, default=0, help="Waves completed count to persist with --save")
+    p_ckpt.add_argument("--active-pr", action="append", type=int, default=[], help="Active PR number to track with --save (repeatable)")
+    p_ckpt.add_argument("--last-event", default="", help="Last watch/wave event string to record with --save")
+    p_ckpt.add_argument("--last-governor-action", default="continue", help="Last governor action to record with --save")
+
+    p_rev = sub.add_parser(
+        "revive-check",
+        help="Fail-closed preflight for outer launchd/cron//schedule supervisors (revive | idle | governor_stop)",
+    )
+    p_rev.add_argument("--area", default=None, help="Optional area:* filter")
+    p_rev.add_argument("--no-needs-spec", action="store_true", help="Do not revive for Stage-1 needs_spec issues")
+    p_rev.add_argument("--watch-prs", action="store_true", help="Also revive when non-draft PRs target the integration branch")
+    p_rev.add_argument(
+        "--checkpoint-path",
+        default="auto",
+        help="Checkpoint path ('auto' = <common_gitdir>/poweruser_wave_state.json, 'none' to disable, or repo-relative path)",
+    )
+    p_rev.add_argument("--max-context-tokens", type=int, default=None, help="Override rollover context ceiling")
+    p_rev.add_argument("--max-waves", type=int, default=None, help="Override max waves before rollover")
+    p_rev.add_argument("--min-quota-pct", type=float, default=None, help="Override low-quota coding pause floor %%")
+    p_rev.add_argument("--current-context-tokens", type=int, default=None, help="Current session context tokens")
+    p_rev.add_argument("--waves-completed", type=int, default=None, help="Override waves completed (default: checkpoint or 0)")
+    p_rev.add_argument("--remaining-quota-pct", type=float, default=None, help="Current remaining model quota %%")
+    p_rev.add_argument("--prs-ahead-of-main", type=int, default=None, help="Current PRs ahead of main on integration train")
+    p_rev.add_argument("--max-age-hours", type=float, default=None, help="Staleness threshold in hours")
+    p_rev.add_argument("--release-stale", action="store_true", help="Release orphaned stale claims without active worktrees")
 
 
 def dispatch_watch_command(
@@ -470,7 +799,7 @@ def dispatch_watch_command(
     tracker: Any,
     list_queue_callable: Callable[..., dict[str, Any]],
 ) -> dict[str, Any]:
-    """Dispatch `wait-next` or `audit-stale` from `queue.main()`."""
+    """Dispatch `wait-next`, `audit-stale`, `wave-checkpoint`, or `revive-check` from `queue.main()`."""
     if args.command == "audit-stale":
         return audit_stale_claims(
             tracker,
@@ -479,8 +808,60 @@ def dispatch_watch_command(
             max_age_hours=args.max_age_hours,
             release=bool(args.release),
         )
+    if args.command == "wave-checkpoint":
+        if args.save and args.clear:
+            raise ValueError("Cannot combine --save and --clear on wave-checkpoint")
+        ckpt_path = resolve_wave_checkpoint_path(repo_dir, args.checkpoint_path)
+        if args.clear:
+            return clear_wave_checkpoint(ckpt_path)
+        if args.save:
+            return save_wave_checkpoint(
+                ckpt_path,
+                waves_completed=args.waves_completed,
+                active_prs=args.active_pr,
+                last_event=args.last_event,
+                last_governor_action=args.last_governor_action,
+            )
+        return {"checkpoint_path": str(ckpt_path), "checkpoint": load_wave_checkpoint(ckpt_path)}
+    if args.command == "revive-check":
+        slug = target if "/" in target else cfg.github_repo
+        raw_ckpt = str(getattr(args, "checkpoint_path", "auto") or "").strip()
+        ckpt_file: Path | None = None
+        if raw_ckpt and raw_ckpt.lower() != "none":
+            if raw_ckpt.lower() == "auto":
+                if _resolve_git_common_dir(repo_dir) is not None:
+                    ckpt_file = resolve_wave_checkpoint_path(repo_dir, "auto")
+            else:
+                ckpt_file = resolve_wave_checkpoint_path(repo_dir, raw_ckpt)
+        return run_revive_check(
+            list_queue_fn=lambda: list_queue_callable(
+                target,
+                cfg,
+                "",
+                area_filter=args.area,
+                repo_dir=repo_dir,
+                tracker=tracker,
+            ),
+            tracker=tracker,
+            cfg=cfg,
+            repo_dir=repo_dir,
+            checkpoint_file=ckpt_file,
+            include_needs_spec=not bool(args.no_needs_spec),
+            watch_prs=bool(args.watch_prs),
+            open_prs_fn=(lambda: _fetch_open_prs_for_train(slug, cfg.queue.integration_branch)) if args.watch_prs else None,
+            max_context_tokens=args.max_context_tokens,
+            max_waves=args.max_waves,
+            min_quota_pct=args.min_quota_pct,
+            current_context_tokens=args.current_context_tokens,
+            waves_completed=args.waves_completed,
+            remaining_quota_pct=args.remaining_quota_pct,
+            prs_ahead_of_main=args.prs_ahead_of_main,
+            max_age_hours=args.max_age_hours,
+            release_stale=bool(args.release_stale),
+        )
     if args.command == "wait-next":
         slug = target if "/" in target else cfg.github_repo
+        ckpt_file = resolve_wave_checkpoint_path(repo_dir, args.checkpoint_path) if args.checkpoint_path else None
         return wait_for_next_work(
             list_queue_fn=lambda: list_queue_callable(
                 target,
@@ -505,5 +886,7 @@ def dispatch_watch_command(
             remaining_quota_pct=args.remaining_quota_pct,
             prs_ahead_of_main=args.prs_ahead_of_main,
             stale_audit_fn=(lambda: audit_stale_claims(tracker, cfg, repo_dir=repo_dir)) if args.include_stale_audit else None,
+            checkpoint_file=ckpt_file,
+            checkpoint_watch_args={"area": args.area, "watch_prs": bool(args.watch_prs)},
         )
     raise ValueError(f"Unsupported watch command: {args.command!r}")

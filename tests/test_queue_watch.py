@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -234,6 +235,141 @@ class TestQueueWatchAndStaleAudit(unittest.TestCase):
         self.assertEqual(a_stale.command, "audit-stale")
         self.assertEqual(a_stale.max_age_hours, 6.0)
         self.assertTrue(a_stale.release)
+
+    def test_wave_checkpoint_persistence_traversal_and_symlink_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            subprocess.run(["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True, timeout=15)
+
+            # Default path resolves inside <common_gitdir>/poweruser_wave_state.json
+            auto_path = qw.resolve_wave_checkpoint_path(root, "auto")
+            self.assertEqual(auto_path.name, qw.DEFAULT_WAVE_CHECKPOINT_FILENAME)
+            self.assertEqual(auto_path.parent.name, ".git")
+
+            # Traversal and outside-repo paths fail closed
+            with self.assertRaises(ValueError):
+                qw.resolve_wave_checkpoint_path(root, "../escape.json")
+            with self.assertRaises(ValueError):
+                qw.resolve_wave_checkpoint_path(root, "/tmp/outside_wave_state.json")
+
+            # Symlinked checkpoint path fails closed
+            target_file = root / "real.json"
+            target_file.write_text("{}", encoding="utf-8")
+            link_path = root / "link_state.json"
+            link_path.symlink_to(target_file)
+            with self.assertRaises(ValueError):
+                qw.resolve_wave_checkpoint_path(root, "link_state.json")
+            with self.assertRaises(ValueError):
+                qw.load_wave_checkpoint(link_path)
+
+            # Round-trip save -> load -> wait_for_next_work reads waves_completed -> clear
+            ckpt_path = qw.resolve_wave_checkpoint_path(root, ".agents/wave_state.json")
+            self.assertIsNone(qw.load_wave_checkpoint(ckpt_path))
+            qw.save_wave_checkpoint(
+                ckpt_path,
+                waves_completed=10,
+                active_prs=[44, 45],
+                last_event="work_available",
+                last_governor_action="continue",
+            )
+            loaded = qw.load_wave_checkpoint(ckpt_path)
+            assert loaded is not None
+            self.assertEqual(loaded["waves_completed"], 10)
+            self.assertEqual(loaded["active_prs"], [44, 45])
+
+            # wait_for_next_work inherits waves_completed=10 from checkpoint and hits max_waves=10 governor_stop!
+            cfg = pu_config.ProjectConfig()
+            res_stop = qw.wait_for_next_work(
+                list_queue_fn=lambda: {"claimable_now": [], "needs_spec": []},
+                cfg=cfg,
+                checkpoint_file=ckpt_path,
+            )
+            self.assertEqual(res_stop["event"], "governor_stop")
+            self.assertEqual(res_stop["checkpoint"]["last_event"], "governor_stop")
+            self.assertEqual(res_stop["checkpoint"]["last_governor_action"], "rollover_handoff")
+
+            clr = qw.clear_wave_checkpoint(ckpt_path)
+            self.assertTrue(clr["cleared"])
+            self.assertIsNone(qw.load_wave_checkpoint(ckpt_path))
+
+    def test_revive_check_decisions_and_cli_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            subprocess.run(["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True, timeout=15)
+            ckpt_path = qw.resolve_wave_checkpoint_path(root, "auto")
+            cfg = pu_config.ProjectConfig()
+            tracker = _FakeTracker([])
+
+            # 1. Idle when queue empty, no open PRs, no active checkpoint PRs
+            idle = qw.run_revive_check(
+                list_queue_fn=lambda: {"claimable_now": [], "needs_spec": []},
+                tracker=tracker,
+                cfg=cfg,
+                repo_dir=root,
+                checkpoint_file=ckpt_path,
+                remaining_quota_pct=50.0,
+            )
+            self.assertEqual(idle["decision"], "idle")
+
+            # 2. Revive when claimable work exists and governors are healthy
+            revive = qw.run_revive_check(
+                list_queue_fn=lambda: {
+                    "claimable_now": [{"number": 7, "title": "Ready", "labels": ["greenlit:local"]}],
+                    "needs_spec": [],
+                },
+                tracker=tracker,
+                cfg=cfg,
+                repo_dir=root,
+                checkpoint_file=ckpt_path,
+                remaining_quota_pct=50.0,
+            )
+            self.assertEqual(revive["decision"], "revive")
+            self.assertEqual(revive["work_summary"]["claimable_now_count"], 1)
+
+            # 3. Fail-closed governor_stop when quota < 5.0% EVEN IF claimable work exists
+            low_q = qw.run_revive_check(
+                list_queue_fn=lambda: {
+                    "claimable_now": [{"number": 7, "title": "Ready", "labels": ["greenlit:local"]}],
+                    "needs_spec": [],
+                },
+                tracker=tracker,
+                cfg=cfg,
+                repo_dir=root,
+                checkpoint_file=ckpt_path,
+                remaining_quota_pct=3.5,
+            )
+            self.assertEqual(low_q["decision"], "governor_stop")
+            self.assertEqual(low_q["governor"]["action"], "pause_low_quota")
+
+            # 4. Revive when checkpoint tracks active_prs even if queue has 0 claimable issues
+            qw.save_wave_checkpoint(ckpt_path, waves_completed=2, active_prs=[48])
+            rev_ckpt = qw.run_revive_check(
+                list_queue_fn=lambda: {"claimable_now": [], "needs_spec": []},
+                tracker=tracker,
+                cfg=cfg,
+                repo_dir=root,
+                checkpoint_file=ckpt_path,
+                remaining_quota_pct=40.0,
+            )
+            self.assertEqual(rev_ckpt["decision"], "revive")
+            self.assertEqual(rev_ckpt["work_summary"]["active_checkpoint_prs"], [48])
+
+            # 5. CLI parser exposes wave-checkpoint, revive-check, and wait-next --checkpoint-path
+            p = pu_queue.build_parser()
+            a_ckpt = p.parse_args(["wave-checkpoint", "--save", "--waves-completed", "3", "--active-pr", "46", "--active-pr", "47"])
+            self.assertEqual(a_ckpt.command, "wave-checkpoint")
+            self.assertTrue(a_ckpt.save)
+            self.assertEqual(a_ckpt.waves_completed, 3)
+            self.assertEqual(a_ckpt.active_pr, [46, 47])
+
+            a_rev = p.parse_args(["revive-check", "--watch-prs", "--remaining-quota-pct", "12.5", "--prs-ahead-of-main", "1"])
+            self.assertEqual(a_rev.command, "revive-check")
+            self.assertTrue(a_rev.watch_prs)
+            self.assertEqual(a_rev.remaining_quota_pct, 12.5)
+            self.assertEqual(a_rev.prs_ahead_of_main, 1)
+
+            a_wait = p.parse_args(["wait-next", "--checkpoint-path", "auto"])
+            self.assertEqual(a_wait.checkpoint_path, "auto")
 
 
 if __name__ == "__main__":

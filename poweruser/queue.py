@@ -2180,7 +2180,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 head_sha=head_sha,
                 github_repo=target if "/" in target else cfg.github_repo,
             )
-        elif args.command in ("wait-next", "audit-stale"):
+        elif args.command in ("wait-next", "audit-stale", "wave-checkpoint", "revive-check"):
             from poweruser._queue_watch import dispatch_watch_command
 
             out = dispatch_watch_command(
