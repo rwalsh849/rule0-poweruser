@@ -25,6 +25,7 @@ from poweruser.subagent_hook import (
 from poweruser.subagent_stats import (
     SubagentStatsError,
     audit_repo_model_pins,
+    classify_cli_command,
     generate_report,
     infer_live_task_type,
     normalize_repo_alias,
@@ -878,6 +879,19 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
                 "followup_message_count",
                 "model_switched",
                 "distinct_models_json",
+                "llm_active_seconds",
+                "cli_fg_wall_seconds",
+                "cli_bg_wait_seconds",
+                "other_tool_wall_seconds",
+                "post_tool_gap_seconds",
+                "cli_fg_cum_seconds",
+                "cli_bg_cum_seconds",
+                "cli_calls_count",
+                "rule0_cli_pure_seconds",
+                "rule0_cli_mixed_seconds",
+                "rule0_cli_pure_calls",
+                "rule0_cli_mixed_calls",
+                "rule0_cli_breakdown_json",
             ):
                 self.assertIn(expected_col, cols)
 
@@ -1467,6 +1481,238 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
                 if os.name != "nt":
                     os.chmod(db_dir, 0o755)
                     os.chmod(db_path, 0o644)
+
+    def test_timing_attribution_cli_classifier_backfill_and_report_dual_profile(self) -> None:
+        # 1. Command classifier: positive rule0/sdid/poweruser matches vs non-rule0 negative guards
+        self.assertEqual(classify_cli_command("rule0 verify --repo-root ."), ("pure_rule0", "rule0 verify"))
+        self.assertEqual(
+            classify_cli_command("cd /tmp/work && export FOO=1 && .local_env/venv/bin/rule0 review-pack --json"),
+            ("pure_rule0", "rule0 review-pack"),
+        )
+        self.assertEqual(
+            classify_cli_command("PYTHONPATH=. python3 -m rule0.guard --repo-root . --check"),
+            ("pure_rule0", "rule0 guard"),
+        )
+        self.assertEqual(classify_cli_command("python3 rule0/guard.py --check"), ("pure_rule0", "rule0/guard.py"))
+        self.assertEqual(classify_cli_command("uv run sdid spec --check"), ("pure_rule0", "sdid spec"))
+        self.assertEqual(classify_cli_command("poweruser train --dry-run"), ("pure_rule0", "poweruser train"))
+        self.assertEqual(
+            classify_cli_command(".venv/bin/pytest -q && .venv/bin/rule0 verify --no-cache"),
+            ("mixed_rule0", "rule0 verify"),
+        )
+        # Negative guards: mentioning `rule0` in paths, grep patterns, or quoted strings MUST NOT match
+        for non_r0 in (
+            "git diff origin/main..HEAD -- .agents/rule0.json",
+            "rg -n rule0 poweruser/",
+            'rg "a && rule0 verify" src/',
+            "pytest tests/test_rule0.py",
+            "ls -la .agents/rule0/",
+            "python3 -c 'print(\"rule0 verify\")'",
+        ):
+            self.assertEqual(classify_cli_command(non_r0), ("none", None), non_r0)
+
+        # 2. End-to-end transcript extraction (streamed parallel tools, fg pure rule0, bg mixed rule0 across turns,
+        #    repair_db_metadata backfill, and report/markdown rendering across Profile A and Profile B)
+        for profile in ("profile_a", "profile_b"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                repo_root = root / ("single_pkg" if profile == "profile_a" else "monorepo")
+                (repo_root / ("src" if profile == "profile_a" else "backend")).mkdir(parents=True)
+                brain = root / "brain"
+                db_path = root / "stats.sqlite"
+                parent_cid = "aaaaaaaa-3333-3333-3333-333333333333"
+                child_cid = "bbbbbbbb-4444-4444-4444-444444444444"
+                bg_tid = f"{child_cid}/task-9"
+
+                child_tl = brain / child_cid / ".system_generated" / "logs" / "transcript.jsonl"
+                child_tl.parent.mkdir(parents=True)
+                events = [
+                    {
+                        "step_index": 0,
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": "2026-12-28T10:00:00Z",
+                        "content": f"<SYSTEM_MESSAGE>[Message] sender={parent_cid} content=Work in github/{repo_root.name}</SYSTEM_MESSAGE>",
+                    },
+                    # Turn 1: streamed parallel update_focus (00:05) + edit_file (00:35) -> LLM=35s, other_tool=2s, post_gap=3s
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-28T10:00:00Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 12000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 800,
+                        "tool_calls": [
+                            {"name": "update_focus", "args": {"focus": "Editing"}},
+                            {"name": "edit_file", "args": {"Path": "a.py"}},
+                        ],
+                    },
+                    {
+                        "step_index": 2,
+                        "source": "MODEL",
+                        "type": "GENERIC",
+                        "created_at": "2026-12-28T10:00:05Z",
+                        "content": "Created At: 2026-12-28T10:00:05Z\nCompleted At: 2026-12-28T10:00:36Z\nOK",
+                    },
+                    {
+                        "step_index": 3,
+                        "source": "MODEL",
+                        "type": "GENERIC",
+                        "created_at": "2026-12-28T10:00:35Z",
+                        "content": "Created At: 2026-12-28T10:00:35Z\nCompleted At: 2026-12-28T10:00:37Z\nEdited",
+                    },
+                    # Turn 2 (10:00:40): foreground pure `sdid spec` (6s) + non-rule0 `git status` (2s) -> LLM=4s, cli_fg_wall=6s, post_gap=2s
+                    {
+                        "step_index": 4,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-28T10:00:40Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 12000,
+                        "output_tokens": 300,
+                        "tool_calls": [
+                            {"name": "run_command", "args": {"CommandLine": '".venv/bin/sdid spec --check"'}},
+                            {"name": "run_command", "args": {"CommandLine": '"git status -sb"'}},
+                        ],
+                    },
+                    {
+                        "step_index": 5,
+                        "source": "MODEL",
+                        "type": "GENERIC",
+                        "created_at": "2026-12-28T10:00:43Z",
+                        "content": "Created At: 2026-12-28T10:00:43Z\nCompleted At: 2026-12-28T10:00:50Z\nCommand exited with code 0.",
+                    },
+                    {
+                        "step_index": 6,
+                        "source": "MODEL",
+                        "type": "GENERIC",
+                        "created_at": "2026-12-28T10:00:44Z",
+                        "content": "Created At: 2026-12-28T10:00:44Z\nCompleted At: 2026-12-28T10:00:46Z\nCommand exited with code 0.",
+                    },
+                    # Turn 3 (10:00:52): background mixed `pytest && rule0 verify` -> LLM=3s, bg_wait=10s (to next turn 10:01:05)
+                    {
+                        "step_index": 7,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-28T10:00:52Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 13000,
+                        "output_tokens": 200,
+                        "tool_calls": [
+                            {
+                                "name": "run_command",
+                                "args": {"CommandLine": '"pytest -q && .venv/bin/rule0 verify --repo-root ."'},
+                            }
+                        ],
+                    },
+                    {
+                        "step_index": 8,
+                        "source": "MODEL",
+                        "type": "GENERIC",
+                        "created_at": "2026-12-28T10:00:55Z",
+                        "content": f"Created At: 2026-12-28T10:00:55Z\nTool is running as a background task with task id: {bg_tid}\nTask Description: pytest",
+                    },
+                    # Turn 4 (10:01:05): no tools, followed by background task completion (Duration: 1m15s = 75s)
+                    {
+                        "step_index": 9,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-28T10:01:05Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 500,
+                        "cache_read_tokens": 14000,
+                        "output_tokens": 100,
+                        "tool_calls": [],
+                    },
+                    {
+                        "step_index": 10,
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": "2026-12-28T10:02:10Z",
+                        "content": f'<SYSTEM_MESSAGE>[Message] sender={bg_tid} content=Task id "{bg_tid}" finished with result:\nDuration: 1m15s\nCommand exited with code 0.</SYSTEM_MESSAGE>',
+                    },
+                ]
+                child_tl.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+                sync_res = sync_brain_dir(db_path, brain, only_subagents=True, source_kind="live_sync")
+                self.assertEqual(sync_res["inserted"], 1)
+
+                conn = open_db(db_path)
+                try:
+                    row = dict(conn.execute("SELECT * FROM subagent_sessions WHERE conversation_id = ?", (child_cid,)).fetchone())
+                finally:
+                    conn.close()
+
+                # LLM: 35s (T1) + 4s (T2) + 3s (T3) = 42s
+                self.assertAlmostEqual(row["llm_active_seconds"], 42.0, places=1)
+                # Other tool wall: T1 37 - 35 = 2s (NOT 31s from update_focus!)
+                self.assertAlmostEqual(row["other_tool_wall_seconds"], 2.0, places=1)
+                # CLI fg wall: T2 50 - 44 = 6s
+                self.assertAlmostEqual(row["cli_fg_wall_seconds"], 6.0, places=1)
+                # CLI bg wait: T3 10:01:05 - 10:00:55 = 10s
+                self.assertAlmostEqual(row["cli_bg_wait_seconds"], 10.0, places=1)
+                # Post-tool gap: T1 (40-37=3s) + T2 (52-50=2s) = 5s
+                self.assertAlmostEqual(row["post_tool_gap_seconds"], 5.0, places=1)
+                # Cumulative CLI: fg=(6s sdid + 2s git)=8s, bg=75s mixed rule0 verify
+                self.assertAlmostEqual(row["cli_fg_cum_seconds"], 8.0, places=1)
+                self.assertAlmostEqual(row["cli_bg_cum_seconds"], 75.0, places=1)
+                self.assertEqual(row["cli_calls_count"], 3)
+                self.assertAlmostEqual(row["rule0_cli_pure_seconds"], 6.0, places=1)
+                self.assertEqual(row["rule0_cli_pure_calls"], 1)
+                self.assertAlmostEqual(row["rule0_cli_mixed_seconds"], 75.0, places=1)
+                self.assertEqual(row["rule0_cli_mixed_calls"], 1)
+                bd = json.loads(row["rule0_cli_breakdown_json"])
+                self.assertEqual(bd["sdid spec"], {"calls": 1, "seconds": 6.0})
+                self.assertEqual(bd["rule0 verify (mixed)"], {"calls": 1, "seconds": 75.0})
+
+                # Zero out timing columns and verify repair_db_metadata backfills them cleanly
+                conn = open_db(db_path)
+                try:
+                    conn.execute(
+                        """
+                        UPDATE subagent_sessions
+                        SET llm_active_seconds = 0.0,
+                            cli_fg_wall_seconds = 0.0,
+                            cli_bg_wait_seconds = 0.0,
+                            other_tool_wall_seconds = 0.0,
+                            post_tool_gap_seconds = 0.0,
+                            cli_fg_cum_seconds = 0.0,
+                            cli_bg_cum_seconds = 0.0,
+                            cli_calls_count = 0,
+                            rule0_cli_pure_seconds = 0.0,
+                            rule0_cli_mixed_seconds = 0.0,
+                            rule0_cli_pure_calls = 0,
+                            rule0_cli_mixed_calls = 0,
+                            rule0_cli_breakdown_json = '{}'
+                        WHERE conversation_id = ?
+                        """,
+                        (child_cid,),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                rep_meta = repair_db_metadata(db_path, brain)
+                self.assertEqual(rep_meta["repaired"], 1)
+
+                report = generate_report(db_path)
+                tb = report["timing_breakdown"]
+                self.assertEqual(tb["sessions_with_timing"], 1)
+                self.assertAlmostEqual(tb["wall_breakdown"]["llm_active_seconds"], 42.0, places=1)
+                self.assertAlmostEqual(tb["cli_cumulative"]["total_seconds"], 83.0, places=1)
+                self.assertAlmostEqual(tb["cli_cumulative"]["non_rule0_seconds"], 2.0, places=1)
+                self.assertAlmostEqual(tb["cli_cumulative"]["rule0_pure_seconds"], 6.0, places=1)
+                self.assertAlmostEqual(tb["cli_cumulative"]["rule0_mixed_seconds"], 75.0, places=1)
+                self.assertEqual(tb["top_rule0_subcommands"][0]["subcommand"], "rule0 verify (mixed)")
+
+                md = render_report_markdown(report)
+                self.assertIn("## Execution Time Breakdown (Agent vs. CLI vs. Rule0)", md)
+                self.assertIn("`rule0 verify (mixed)`", md)
+                self.assertIn("`sdid spec`", md)
 
 
 if __name__ == "__main__":
