@@ -276,6 +276,51 @@ def _sync_submodules_if_present(
     )
 
 
+def _record_train_friction_failure(
+    repo_dir: Path,
+    *,
+    branch: str,
+    stage: str,
+    runner: CommandRunner,
+) -> None:
+    """Append an opt-in S3 train failure event to `<common_gitdir>/rule0_friction.jsonl` (fail-open)."""
+    cfg_file = repo_dir / ".agents" / "rule0.json"
+    if not cfg_file.is_file():
+        return
+    try:
+        raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"WARNING: skipping train friction log; unable to parse {cfg_file}: {exc}\n")
+        return
+    r0_sec = raw_cfg.get("rule0") if isinstance(raw_cfg, dict) else None
+    if not isinstance(r0_sec, dict) or not bool(r0_sec.get("friction_telemetry", False)):
+        return
+    gitdir_res = runner(["git", "rev-parse", "--git-common-dir"], repo_dir, None)
+    if gitdir_res.returncode != 0 or not gitdir_res.stdout.strip():
+        return
+    raw_gd = Path(gitdir_res.stdout.strip())
+    gd = raw_gd if raw_gd.is_absolute() else (repo_dir / raw_gd).resolve()
+    log_path = gd / "rule0_friction.jsonl"
+    if log_path.is_symlink():
+        return
+    clean_stage = re.sub(r"[^A-Za-z0-9_]+", "_", str(stage or "sweep")).strip("_") or "sweep"
+    code = f"Train_{clean_stage}"
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "branch": str(branch or "integrate/train"),
+        "source": "train",
+        "tool": "train",
+        "outcome": "fail",
+        "codes": {code: 1},
+    }
+    try:
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, sort_keys=True) + "\n")
+    except OSError as exc:
+        sys.stderr.write(f"WARNING: failed to append train friction log {log_path}: {exc}\n")
+        return
+
+
 def _rollback_branch(runner: CommandRunner, repo_dir: Path, target_sha: str) -> bool:
     if not target_sha:
         return False
@@ -903,6 +948,12 @@ def run_sweep(
         rolled_back = False
         if merged_prs or train_sha != pre_sweep_sha:
             rolled_back = _rollback_branch(runner, resolved_repo, pre_sweep_sha)
+        _record_train_friction_failure(
+            resolved_repo,
+            branch=clean_base,
+            stage=str(exc.details.get("stage") or "sweep"),
+            runner=runner,
+        )
         details = dict(exc.details)
         details["merged_prs_before_failure"] = list(merged_prs)
         details["rolled_back_to"] = pre_sweep_sha if rolled_back else None
