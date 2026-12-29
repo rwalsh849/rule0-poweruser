@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.11 (2026-12-29)
+
+Drop-in patch release adding agent vs. CLI vs. `rule0`-ecosystem execution-time breakdown telemetry to `poweruser subagent-stats` (`poweruser/_subagent_timing.py`, PR #40) and updating multi-worker SDLC orchestration standards for multi-car worktrain batching, parallel PR CI + warm-worker Cold-Audit fix loops, and evidence-backed advisory tab rollover (PR #41).
+
+### Added & Changed
+- **Agent vs. CLI vs. `rule0` Execution-Time Breakdown Telemetry (`poweruser/_subagent_timing.py`, `poweruser/subagent_stats.py`, `spec/capabilities/CAP-004.md`, `tests/test_subagent_stats.py` — PR #40):**
+  - Added pure-stdlib `poweruser/_subagent_timing.py` classifying per-turn agent think/generation time, non-`rule0` CLI time, `rule0`-ecosystem CLI time (`rule0`, `sdid`, `poweruser`, `guard.py`, `review_pack.py`), non-CLI tool time, and idle/wait gaps from transcript logs.
+  - Added 13 SQLite timing columns to `subagent_sessions` with automatic idempotent `ALTER TABLE` migration in `open_db()`, historical backfill support via `poweruser subagent-sync --repair-metadata`, and formatted execution-time breakdown reporting in `poweruser subagent-report`.
+- **Multi-Car Worktrain Batching, Warm Cold-Audit Fix Loop & Advisory Rollover (`standards/WORK_QUEUE_AND_TRAIN.md`, `skills/pr-integration-train/SKILL.md`, `standards/SUBAGENT_MODEL_ROUTING.md` — PR #41):**
+  - Documented multi-car worktrain batching, parallel PR CI + warm-worker Cold-Audit fix loops (dispatching Cold Audits in parallel with CI and reusing warm workers for targeted fixes), and advisory-only tab rollover backed by empirical `quota-audit` evidence.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.10` → `0.2.11`):** Zero breaking CLI or config changes; existing SQLite telemetry databases migrate automatically on first open. Run `poweruser subagent-sync --repair-metadata` after upgrading to backfill execution-time breakdown columns on historical sessions.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.12" "rule0-sdid==0.14.2" "rule0-poweruser==0.2.11"`.
+
 ## 0.2.10 (2026-12-28)
 
 Drop-in patch release adding strictly read-only SQLite WAL reporting (`--hours` / `--since` Python UTC ISO-8601 window filtering) and a structured `--anomalies` digest (Markdown + `--json`) to `poweruser subagent-report` (`#37`, PR #38).
