@@ -34,7 +34,18 @@ from poweruser._subagent_metadata import (
     repair_parent_cycles_in_db,
     resolve_canonical_repo_alias,
 )
+from poweruser._subagent_timing import (
+    TIMING_COLUMN_DEFAULTS,
+    TIMING_COLUMN_NAMES,
+    TIMING_SESSION_COLUMNS,
+    build_timing_summary,
+    extract_timing_metrics,
+    render_timing_markdown,
+)
+from poweruser._subagent_timing import classify_cli_command as _classify_cli_command
 from poweruser.config import resolve_brain_dir, resolve_subagent_db_path
+
+classify_cli_command = _classify_cli_command
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS pricing_profiles (
@@ -127,7 +138,20 @@ CREATE TABLE IF NOT EXISTS subagent_sessions (
     context_inject_count INTEGER NOT NULL DEFAULT 0,
     followup_message_count INTEGER NOT NULL DEFAULT 0,
     model_switched INTEGER NOT NULL DEFAULT 0,
-    distinct_models_json TEXT NOT NULL DEFAULT '[]'
+    distinct_models_json TEXT NOT NULL DEFAULT '[]',
+    llm_active_seconds REAL NOT NULL DEFAULT 0.0,
+    cli_fg_wall_seconds REAL NOT NULL DEFAULT 0.0,
+    cli_bg_wait_seconds REAL NOT NULL DEFAULT 0.0,
+    other_tool_wall_seconds REAL NOT NULL DEFAULT 0.0,
+    post_tool_gap_seconds REAL NOT NULL DEFAULT 0.0,
+    cli_fg_cum_seconds REAL NOT NULL DEFAULT 0.0,
+    cli_bg_cum_seconds REAL NOT NULL DEFAULT 0.0,
+    cli_calls_count INTEGER NOT NULL DEFAULT 0,
+    rule0_cli_pure_seconds REAL NOT NULL DEFAULT 0.0,
+    rule0_cli_mixed_seconds REAL NOT NULL DEFAULT 0.0,
+    rule0_cli_pure_calls INTEGER NOT NULL DEFAULT 0,
+    rule0_cli_mixed_calls INTEGER NOT NULL DEFAULT 0,
+    rule0_cli_breakdown_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_model_effort ON subagent_sessions(model_family, effort_tier);
@@ -224,6 +248,7 @@ def open_db(db_path: Path) -> sqlite3.Connection:
         ("followup_message_count", "INTEGER NOT NULL DEFAULT 0"),
         ("model_switched", "INTEGER NOT NULL DEFAULT 0"),
         ("distinct_models_json", "TEXT NOT NULL DEFAULT '[]'"),
+        *TIMING_SESSION_COLUMNS,
     ):
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE subagent_sessions ADD COLUMN {col_name} {col_ddl}")
@@ -474,6 +499,7 @@ def parse_transcript_metrics(
     seen_first_edit = False
     exploration_turns_before_edit = 0
     files_read_before_edit = 0
+    parsed_events: list[dict[str, Any]] = []
 
     for line in raw_text.splitlines():
         if not line.strip():
@@ -484,6 +510,7 @@ def parse_transcript_metrics(
             continue
         if not isinstance(o, dict):
             continue
+        parsed_events.append(o)
 
         ev_type = o.get("type")
         if ev_type == "ERROR_MESSAGE":
@@ -664,6 +691,11 @@ def parse_transcript_metrics(
         forbidden_tokens=forbidden_tokens,
     )
 
+    timing_metrics = extract_timing_metrics(
+        parsed_events,
+        active_gap_threshold_seconds=_ACTIVE_GAP_THRESHOLD_SECONDS,
+    )
+
     return {
         "conversation_id": cid,
         "parent_conversation_id": inferred_parent,
@@ -754,6 +786,7 @@ def parse_transcript_metrics(
         "followup_message_count": followup_message_count,
         "model_switched": 1 if len(distinct_models) > 1 else 0,
         "distinct_models_json": json.dumps(distinct_models),
+        **timing_metrics,
     }
 
 
@@ -839,6 +872,7 @@ _SESSION_COLUMNS: tuple[str, ...] = (
     "followup_message_count",
     "model_switched",
     "distinct_models_json",
+    *TIMING_COLUMN_NAMES,
 )
 
 
@@ -871,6 +905,9 @@ def upsert_session(conn: sqlite3.Connection, record: Mapping[str, Any]) -> str:
     ).fetchone()
 
     merged_record = dict(record)
+    for col, default_val in TIMING_COLUMN_DEFAULTS.items():
+        if merged_record.get(col) is None:
+            merged_record[col] = existing[col] if (existing is not None and existing[col] is not None) else default_val
     if existing is not None:
         merged_record["source_kind"] = _resolve_effective_source_kind(
             existing["source_kind"],
@@ -976,14 +1013,16 @@ def repair_db_metadata(
     counts = {"scanned": 0, "repaired": 0, "cycles_broken": 0, "pruned_roots": 0}
     conn = open_db(db_path)
     try:
+        timing_select = ", ".join(TIMING_COLUMN_NAMES)
+        timing_set = ", ".join(f"{col} = ?" for col in TIMING_COLUMN_NAMES)
         rows = conn.execute(
-            """
+            f"""
             SELECT conversation_id, parent_conversation_id, role, subagent_type, repo_alias,
                    task_type, model_id, model_family, effort_tier, requested_model_label,
                    active_seconds, attempt1_active_seconds,
                    failed_command_count, tool_error_count, hook_deny_count, context_inject_count,
                    followup_message_count,
-                   model_switched, distinct_models_json, transcript_path, source_kind
+                   model_switched, distinct_models_json, {timing_select}, transcript_path, source_kind
             FROM subagent_sessions
             WHERE source_kind IN ('live_hook', 'live_sync')
             """
@@ -1025,6 +1064,7 @@ def repair_db_metadata(
             new_followups = int(row["followup_message_count"] or 0)
             new_model_switched = int(row["model_switched"] or 0)
             new_distinct_models = str(row["distinct_models_json"] or "[]")
+            new_timing: dict[str, Any] = {col: row[col] for col in TIMING_COLUMN_NAMES}
 
             if tpath is not None:
                 parsed = parse_transcript_metrics(
@@ -1056,6 +1096,7 @@ def repair_db_metadata(
                     new_followups = int(parsed["followup_message_count"])
                     new_model_switched = int(parsed["model_switched"])
                     new_distinct_models = str(parsed["distinct_models_json"])
+                    new_timing = {col: parsed[col] for col in TIMING_COLUMN_NAMES}
             else:
                 if spawn_meta:
                     new_parent = spawn_meta.get("parent_conversation_id") or new_parent
@@ -1097,10 +1138,11 @@ def repair_db_metadata(
                 or new_followups != int(row["followup_message_count"] or 0)
                 or new_model_switched != int(row["model_switched"] or 0)
                 or new_distinct_models != str(row["distinct_models_json"] or "[]")
+                or any(new_timing[col] != row[col] for col in TIMING_COLUMN_NAMES)
             )
             if changed:
                 conn.execute(
-                    """
+                    f"""
                     UPDATE subagent_sessions
                     SET parent_conversation_id = ?,
                         role = ?,
@@ -1118,7 +1160,8 @@ def repair_db_metadata(
                         context_inject_count = ?,
                         followup_message_count = ?,
                         model_switched = ?,
-                        distinct_models_json = ?
+                        distinct_models_json = ?,
+                        {timing_set}
                     WHERE conversation_id = ?
                     """,
                     (
@@ -1139,6 +1182,7 @@ def repair_db_metadata(
                         new_followups,
                         new_model_switched,
                         new_distinct_models,
+                        *(new_timing[col] for col in TIMING_COLUMN_NAMES),
                         cid,
                     ),
                 )
@@ -1618,11 +1662,17 @@ def generate_report(
                     "mean_hook_denies": round(sum(_safe_int(r, "hook_deny_count") for r in grp) / n, 2),
                     "mean_context_injects": round(sum(_safe_int(r, "context_inject_count") for r in grp) / n, 2),
                     "mean_followups": round(sum(_safe_int(r, "followup_message_count") for r in grp) / n, 1),
+                    "mean_llm_sec": round(sum(_safe_float(r, "llm_active_seconds") for r in grp) / n, 1),
+                    "mean_cli_cum_sec": round(
+                        sum(_safe_float(r, "cli_fg_cum_seconds") + _safe_float(r, "cli_bg_cum_seconds") for r in grp) / n,
+                        1,
+                    ),
                 }
             )
         by_model_effort.sort(key=lambda r: (r["mean_bcu"], str(r["model_family"] or ""), str(r["effort_tier"] or "")))
 
         stale_pins = audit_repo_model_pins(repo_root) if repo_root is not None else []
+        timing_breakdown = build_timing_summary(filtered, top_n=top_n)
         result: dict[str, Any] = {
             "pricing_profile": prof_label,
             "weights": {"uncached_input": uw, "cache_read": cw, "output": ow},
@@ -1636,6 +1686,7 @@ def generate_report(
                 "overall_cache_hit_pct": round(100.0 * total_ca / total_in, 2) if total_in > 0 else 0.0,
             },
             "by_model_effort": by_model_effort,
+            "timing_breakdown": timing_breakdown,
             "stale_model_pins": stale_pins,
         }
         if include_anomalies:
@@ -1680,6 +1731,10 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
             f"{r['mean_output_k']:.1f}k | {r['mean_peak_ctx_k']:.1f}k | {ch} | "
             f"{r['cold_wipes_5m']}/{r['idle_gaps_5m']}{wipe_pct} | {fp} | {ho} | {comp} | {r['gate_exhaustions']} |"
         )
+
+    timing = report.get("timing_breakdown")
+    if isinstance(timing, Mapping):
+        lines.extend(render_timing_markdown(timing))
 
     anomalies = report.get("anomalies")
     if isinstance(anomalies, Mapping):
