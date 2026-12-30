@@ -36,6 +36,7 @@ if __package__ in (None, ""):
 from benchmarks.eval_effort_harness import assert_no_leaks
 from benchmarks.rule0_enforcement_ablation import (
     analyze_rule0_enforcement_ablation,
+    reconcile_posthoc_enforcement_row,
     render_rule0_enforcement_markdown,
 )
 from benchmarks.sdid_ablation import analyze_sdid_ablation, render_ablation_markdown
@@ -515,6 +516,7 @@ def _cohort_sensitivity_analysis(rows: Sequence[Mapping[str, Any]]) -> dict[str,
 
 def analyze_runs(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Run complete statistical analysis over anonymized benchmark run records."""
+    rows = [reconcile_posthoc_enforcement_row(r) for r in rows]
     n = len(rows)
     under_count = sum(1 for r in rows if r["is_underpowered"])
     signal_stats: list[dict[str, Any]] = []

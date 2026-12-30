@@ -30,6 +30,7 @@ from benchmarks.rule0_enforcement_ablation import (
     is_rule0_enforcement_arm,
     is_rule0_stripped_arm,
     link_filtered_venv,
+    reconcile_posthoc_enforcement_row,
     render_rule0_enforcement_markdown,
     validate_eval_mode,
     verify_no_rule0_leakage,
@@ -643,6 +644,174 @@ class TestRule0EnforcementAblation(unittest.TestCase):
         strat_md = render_rule0_enforcement_markdown(strat)
         self.assertIn("### Evaluation Mode: `single_shot`", strat_md)
         self.assertIn("### Evaluation Mode: `send_back_loop`", strat_md)
+
+    def test_posthoc_unstripped_oracle_reconciles_first_pass_gates(self) -> None:
+        """Stripped-worktree sdid must not poison first_pass_gates_passed; unstripped posthoc is canonical."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            repo_dir = tmp_path / "source_repo"
+            base_sha, sol_sha = _init_sample_repo(repo_dir)
+            stub_dir = tmp_path / "stubs"
+            stub_dir.mkdir()
+            rule0_stub = _make_stub_cli(stub_dir, "rule0_ok", exit_code=0, stdout="{}")
+
+            # sdid stub that FAILS with [Decisions] whenever AGENTS.md is missing (stripped sandbox)
+            # and PASSES on an unstripped checkout where AGENTS.md exists.
+            sdid_env_aware = stub_dir / "sdid_env_aware.py"
+            sdid_env_aware.write_text(
+                "import pathlib, sys\n"
+                "repo_root = pathlib.Path(sys.argv[sys.argv.index('--repo-root') + 1])\n"
+                "if not (repo_root / 'AGENTS.md').is_file():\n"
+                "    print('[Decisions] missing AGENTS.md')\n"
+                "    sys.exit(1)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            # guard stub that fails on unstripped checkout (negative fail-closed verification)
+            rule0_guard_fail = stub_dir / "rule0_guard_fail.py"
+            rule0_guard_fail.write_text(
+                "import sys\n"
+                "if 'guard' in sys.argv:\n"
+                "    print('[DiffSilentSwallower] bad')\n"
+                "    sys.exit(1)\n"
+                "print('{}')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+
+            manifest = BenchmarkManifest(
+                schema_version="1.0",
+                forbidden_leak_tokens=(),
+                default_rule0_cmd=(sys.executable, str(rule0_stub)),
+                default_sdid_cmd=(sys.executable, str(sdid_env_aware)),
+                tasks=(
+                    TaskSpec(
+                        task_id="enf_03",
+                        repo_alias="repo_1",
+                        repo_path=str(repo_dir),
+                        base_commit=base_sha,
+                        solution_commit=sol_sha,
+                        task_type="pure_code",
+                        complexity_tier="M",
+                        had_historical_rework=False,
+                        rework_kind="none",
+                        issue_title="Raise ValueError when divisor is zero",
+                        issue_body="Update divide() to raise ValueError on zero divisor.",
+                        test_cmd=(sys.executable, "-m", "unittest", "tests/test_calc.py"),
+                        holdout_files=(HoldoutFileSpec(path="tests/test_calc.py", ref=sol_sha),),
+                        holdout_test_cmd=(sys.executable, "-m", "unittest", "tests/test_calc.py"),
+                        check_mutation=False,
+                        timeout_seconds=60,
+                    ),
+                ),
+            )
+            wt_root = tmp_path / "sandboxes"
+            attempts_jsonl = tmp_path / "attempts.jsonl"
+            runs_jsonl = tmp_path / "runs.jsonl"
+
+            prep = prepare_worktree(
+                manifest, "enf_03", "model-a", "high", wt_root,
+                ablation_arm="spec_only_polite", eval_mode="single_shot",
+            )
+            wt_dir = Path(prep["worktree_path"])
+            (wt_dir / "src" / "calc.py").write_text(
+                "def divide(a: int, b: int) -> float:\n"
+                "    if b == 0:\n"
+                "        raise ValueError('divisor must be non-zero')\n"
+                "    return a / b\n",
+                encoding="utf-8",
+            )
+            state_file = Path(prep["state_file"])
+            ev = evaluate_attempt(manifest, state_file, attempts_jsonl, skip_mutation=True)
+            # Stripped-worktree sdid is skipped during evaluate_attempt -> zero bogus Decisions failures
+            self.assertEqual(ev["attempt_record"]["sdid_violations"], 0)
+            self.assertTrue(ev["attempt_record"]["sdid_ok"])
+
+            hold = evaluate_holdout(manifest, state_file)
+            self.assertTrue(hold["posthoc_sdid_checked"])
+            self.assertTrue(hold["posthoc_sdid_passed"])
+            self.assertEqual(hold["posthoc_sdid_violations"], 0)
+
+            summary = finalize_run(manifest, state_file, runs_jsonl)
+            self.assertTrue(summary["first_pass_gates_passed"])
+            self.assertTrue(summary["final_gates_passed"])
+            self.assertEqual(summary["first_pass_violations"], 0)
+            self.assertEqual(summary["first_pass_sdid_violations"], 0)
+
+            # Negative fail-closed case: when posthoc guard fails on unstripped checkout,
+            # single-attempt rule0_enforced MUST fail closed on both first_pass and final_gates_passed.
+            manifest_fail = BenchmarkManifest(
+                schema_version="1.0",
+                forbidden_leak_tokens=(),
+                default_rule0_cmd=(sys.executable, str(rule0_guard_fail)),
+                default_sdid_cmd=(sys.executable, str(sdid_env_aware)),
+                tasks=manifest.tasks,
+            )
+            prep_fail = prepare_worktree(
+                manifest_fail, "enf_03", "model-b", "high", wt_root,
+                ablation_arm="rule0_enforced", eval_mode="single_shot",
+            )
+            state_fail = Path(prep_fail["state_file"])
+            evaluate_attempt(manifest_fail, state_fail, attempts_jsonl, skip_mutation=True)
+            evaluate_holdout(manifest_fail, state_fail)
+            summary_fail = finalize_run(manifest_fail, state_fail, runs_jsonl)
+            self.assertFalse(summary_fail["first_pass_gates_passed"])
+            self.assertFalse(summary_fail["final_gates_passed"])
+            self.assertEqual(summary_fail["first_pass_guard_violations"], 1)
+            self.assertEqual(summary_fail["first_pass_violations"], 1)
+
+        # Retroactive reconciliation of legacy Phase-1 stripped-worktree rows (attempts_used=1)
+        legacy_row = {
+            "run_id": "t3_03__m__high__spec_only_polite",
+            "task_id": "t3_03",
+            "repo_alias": "repo_1",
+            "model": "m",
+            "effort": "high",
+            "ablation_arm": "spec_only_polite",
+            "eval_mode": "single_shot",
+            "complexity_tier": "M",
+            "task_type": "polyglot_arch",
+            "had_historical_rework": False,
+            "attempts_used": 1,
+            "send_back_count": 0,
+            "first_pass_gates_passed": False,
+            "first_pass_violations": 27,
+            "first_pass_guard_violations": 0,
+            "first_pass_test_audit_violations": 0,
+            "first_pass_sdid_violations": 27,
+            "first_pass_tests_ok": True,
+            "final_gates_passed": True,
+            "holdout_passed": True,
+            "holdout_pass_rate": 1.0,
+            "posthoc_guard_passed": True,
+            "posthoc_guard_violations": 0,
+            "posthoc_test_audit_passed": True,
+            "posthoc_test_audit_violations": 0,
+            "posthoc_sdid_checked": True,
+            "posthoc_sdid_passed": True,
+            "posthoc_sdid_violations": 0,
+            "solution_file_jaccard": 0.9,
+            "is_underpowered": False,
+            "completeness_score": 1.0,
+        }
+        reconciled = reconcile_posthoc_enforcement_row(legacy_row)
+        self.assertTrue(reconciled["first_pass_gates_passed"])
+        self.assertEqual(reconciled["first_pass_violations"], 0)
+        self.assertEqual(reconciled["first_pass_sdid_violations"], 0)
+        self.assertTrue(reconciled["final_gates_passed"])
+
+        # Multi-attempt rows (attempts_used=2) keep attempt-1 fields untouched
+        multi_row = dict(legacy_row, attempts_used=2, send_back_count=1, first_pass_violations=2)
+        multi_rec = reconcile_posthoc_enforcement_row(multi_row)
+        self.assertEqual(multi_rec["first_pass_violations"], 2)
+
+        # analyze_runs reconciles legacy rows so stratified 1st-pass green rate is 100%, not 0%
+        analysis = analyze_runs([legacy_row])
+        self.assertEqual(analysis["stratified"]["by_model"][0]["first_pass_green_rate"], 1.0)
+        self.assertEqual(analysis["stratified"]["by_model"][0]["mean_first_pass_violations"], 0.0)
+        md = render_markdown_report(analysis)
+        self.assertIn("All Blinded Gates", md)
+        self.assertIn("Mean Jaccard", md)
 
 
 if __name__ == "__main__":
