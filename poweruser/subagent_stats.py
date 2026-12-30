@@ -53,7 +53,7 @@ from poweruser._subagent_timing import (
     render_timing_markdown,
 )
 from poweruser._subagent_timing import classify_cli_command as _classify_cli_command
-from poweruser.config import load_config, resolve_brain_dir, resolve_subagent_db_path
+from poweruser.config import load_config, resolve_brain_dir, resolve_subagent_db_path, warn_if_stale_default_db
 
 classify_cli_command = _classify_cli_command
 
@@ -2090,6 +2090,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Include structured anomaly digest (by-repo activity, >=5m wipe rates, friction/BCU/context outliers, model switches, metadata health)",
     )
     p_rep.add_argument("--top-n", type=int, default=10, help="Max outlier rows per anomaly table (default: 10)")
+    p_rep.add_argument("--print-db-path", action="store_true", help="Print resolved active DB path and exit")
     p_rep.add_argument("--json", action="store_true")
 
     p_rt = sub.add_parser("route", help="Calculate recommended subagent model & effort")
@@ -2118,6 +2119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_age_hours=args.max_age_hours,
         )
         out: dict[str, Any] = {"ok": True, "db_path": str(db_path), **res}
+        warn_if_stale_default_db(db_path, explicit_db_path=args.db_path is not None, payload=out)
         if args.repair_metadata:
             out["repair"] = repair_db_metadata(
                 db_path,
@@ -2148,26 +2150,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if not fres["errors"] else 1
 
     if args.cmd == "report":
+        if args.print_db_path:
+            warn_if_stale_default_db(db_path, explicit_db_path=args.db_path is not None)
+            print(str(db_path))
+            return 0
         try:
             rep = generate_report(
-                db_path,
-                pricing_profile=args.pricing_profile,
-                cache_weight=args.cache_weight,
-                output_weight=args.output_weight,
-                source_kind=args.source_kind,
-                repo_root=args.repo_root,
-                hours=args.hours,
-                since=args.since,
-                include_anomalies=bool(args.anomalies),
-                top_n=args.top_n,
+                db_path, pricing_profile=args.pricing_profile, cache_weight=args.cache_weight,
+                output_weight=args.output_weight, source_kind=args.source_kind, repo_root=args.repo_root,
+                hours=args.hours, since=args.since, include_anomalies=bool(args.anomalies), top_n=args.top_n,
             )
         except SubagentStatsError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
-        if args.json:
-            print(json.dumps(rep, indent=2))
-        else:
-            print(render_report_markdown(rep))
+        rep["db_path"] = str(db_path)
+        warn_if_stale_default_db(db_path, explicit_db_path=args.db_path is not None, payload=rep)
+        print(json.dumps(rep, indent=2) if args.json else render_report_markdown(rep))
         return 0
 
     if args.cmd == "route":

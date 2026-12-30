@@ -1714,6 +1714,75 @@ class TestSubagentStatsAndRouting(unittest.TestCase):
                 self.assertIn("`rule0 verify (mixed)`", md)
                 self.assertIn("`sdid spec`", md)
 
+    def test_stale_default_db_divergence_detection_and_cli(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from poweruser.cli import main as cli_main
+        from poweruser.config import detect_stale_default_subagent_db
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            default_db = fake_home / ".local" / "share" / "rule0-poweruser" / "subagent_stats.sqlite"
+            active_db = root / "external" / "subagent_stats.sqlite"
+            active_db.parent.mkdir(parents=True, exist_ok=True)
+            open_db(active_db).close()
+
+            # 1. No file at default path -> None
+            self.assertIsNone(detect_stale_default_subagent_db(active_db, default_path=default_db))
+
+            # 2. Separate stale file at default path -> warning dict
+            default_db.parent.mkdir(parents=True, exist_ok=True)
+            default_db.write_bytes(b"stale-bytes")
+            stale = detect_stale_default_subagent_db(active_db, default_path=default_db)
+            self.assertIsNotNone(stale)
+            assert stale is not None
+            self.assertEqual(stale["default_db_path"], str(default_db.resolve()))
+            self.assertEqual(stale["active_db_path"], str(active_db.resolve()))
+            self.assertEqual(stale["size_bytes"], len(b"stale-bytes"))
+            self.assertIn("subagent-db-path", stale["warning"])
+
+            # 3. Same path -> None
+            self.assertIsNone(detect_stale_default_subagent_db(default_db, default_path=default_db))
+
+            # 4. Symlink at default path pointing to active DB -> None
+            default_db.unlink()
+            default_db.symlink_to(active_db)
+            self.assertIsNone(detect_stale_default_subagent_db(active_db, default_path=default_db))
+
+            # 5. CLI `subagent-db-path` and `subagent-report --print-db-path` surface active path & stale warning
+            default_db.unlink()
+            default_db.write_bytes(b"stale-bytes")
+            with (
+                patch.dict(os.environ, {"RULE0_POWERUSER_SUBAGENT_DB": str(active_db)}, clear=False),
+                patch("poweruser.config.Path.home", return_value=fake_home),
+            ):
+                out_plain, err_plain = StringIO(), StringIO()
+                with redirect_stdout(out_plain), redirect_stderr(err_plain):
+                    rc = cli_main(["subagent-db-path"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(out_plain.getvalue().strip(), str(active_db.resolve()))
+                self.assertIn("WARNING:", err_plain.getvalue())
+
+                out_json, err_json = StringIO(), StringIO()
+                with redirect_stdout(out_json), redirect_stderr(err_json):
+                    rc_j = cli_main(["subagent-db-path", "--json"])
+                self.assertEqual(rc_j, 0)
+                payload = json.loads(out_json.getvalue())
+                self.assertEqual(payload["db_path"], str(active_db.resolve()))
+                self.assertFalse(payload["is_default"])
+                self.assertTrue(payload["exists"])
+                self.assertIsNotNone(payload["stale_default_db"])
+
+                out_rep, err_rep = StringIO(), StringIO()
+                with redirect_stdout(out_rep), redirect_stderr(err_rep):
+                    rc_r = cli_main(["subagent-report", "--print-db-path"])
+                self.assertEqual(rc_r, 0)
+                self.assertEqual(out_rep.getvalue().strip(), str(active_db.resolve()))
+                self.assertIn("WARNING:", err_rep.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
