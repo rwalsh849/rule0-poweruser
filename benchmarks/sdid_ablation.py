@@ -526,6 +526,7 @@ def export_orphan_repo(
         strip_report = strip_sdid_from_sandbox(dest_dir)
     elif strip_rule0:
         from benchmarks.rule0_enforcement_ablation import (
+            strip_git_hooks_in_sandbox,
             strip_rule0_from_sandbox,
             verify_no_rule0_leakage,
         )
@@ -545,6 +546,8 @@ def export_orphan_repo(
                 )
 
     _run_git_checked(dest_dir, "init", "-q")
+    if strip_rule0:
+        strip_git_hooks_in_sandbox(dest_dir, removed_paths=strip_report.get("removed_paths"))
     _run_git_checked(dest_dir, "config", "user.name", "Rule0 Ablation")
     _run_git_checked(dest_dir, "config", "user.email", "ablation@example.invalid")
     _run_git_checked(dest_dir, "add", "-A")

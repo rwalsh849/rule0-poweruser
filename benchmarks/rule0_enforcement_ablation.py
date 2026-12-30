@@ -42,6 +42,8 @@ RULE0_STRIPPED_ARMS: frozenset[str] = frozenset(
     {"spec_only_polite", "spec_only_yelling"}
 )
 
+VALID_EVAL_MODES: frozenset[str] = frozenset({"single_shot", "send_back_loop"})
+
 _RULE0_STRIP_RELPATHS: tuple[str, ...] = (
     "AGENTS.md",
     "CLAUDE.md",
@@ -49,26 +51,48 @@ _RULE0_STRIP_RELPATHS: tuple[str, ...] = (
     ".agents",
     ".rule0",
     ".rule0.json",
+    ".sdid",
     ".githooks",
+    ".pre-commit-config.yaml",
     ".claude",
     ".cursor",
     ".codex",
     ".windsurf",
     ".github/copilot-instructions.md",
     "standards/RULE0.md",
+    "standards/LOOKING_FOR_TROUBLE.md",
+    "standards/GITHUB_WORKFLOW.md",
+    "standards/RELEASE_AND_DEPLOY.md",
     "docs/agents",
 )
+
+_NESTED_AGENT_DOC_NAMES: frozenset[str] = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md"})
 
 _RULE0_WORKFLOW_RE = re.compile(r"rule0", re.IGNORECASE)
 
 _RULE0_CLI_INVOKE_RE = re.compile(
-    r"(?:^|[;&|(\s`'\"/])(?:rule0|sdid|poweruser)(?:\s|$|[;&|)'\"])",
+    r"(?:^|[;&|(\s`'\"/])(?:rule0|sdid|poweruser)(?:\s|\.|$|[;&|)'\"])",
     re.IGNORECASE,
 )
 
 _RULE0_PATH_ACCESS_RE = re.compile(
-    r"(?:^|[/'\"`\s])(?:\.agents(?:/|$)|\.rule0(?:/|\.json|$)|\.githooks(?:/|$)|"
-    r"AGENTS\.md|CLAUDE\.md|GEMINI\.md|standards/RULE0\.md)",
+    r"(?:^|[/'\"`\s])(?:"
+    r"\.agents(?:[/\s\"'`,;)}\]]|$)|"
+    r"\.rule0(?:\.json)?(?:[/\s\"'`,;)}\]]|$)|"
+    r"\.sdid(?:[/\s\"'`,;)}\]]|$)|"
+    r"\.githooks(?:[/\s\"'`,;)}\]]|$)|"
+    r"\.pre-commit-config\.yaml(?:[/\s\"'`,;)}\]]|$)|"
+    r"\.(?:claude|cursor|codex|windsurf)(?:[/\s\"'`,;)}\]]|$)|"
+    r"\.github/copilot-instructions\.md(?:[/\s\"'`,;)}\]]|$)|"
+    r"docs/agents(?:[/\s\"'`,;)}\]]|$)|"
+    r"AGENTS\.md|CLAUDE\.md|GEMINI\.md|"
+    r"standards/(?:RULE0|LOOKING_FOR_TROUBLE|GITHUB_WORKFLOW|RELEASE_AND_DEPLOY)\.md)",
+)
+
+_RULE0_PROMPT_LEAK_RE = re.compile(
+    r"(?:\bAGENTS\.md\b|\bCLAUDE\.md\b|\bGEMINI\.md\b|\.agents/rule0\.json|"
+    r"standards/RULE0\.md|\brule0\s+(?:guard|test-audit|verify|review-pack)\b)",
+    re.IGNORECASE,
 )
 
 _INSPECTION_TOOLS: frozenset[str] = frozenset(
@@ -84,6 +108,68 @@ def is_rule0_enforcement_arm(arm: str) -> bool:
 def is_rule0_stripped_arm(arm: str) -> bool:
     """Return True for arms where all Rule 0 context, configs, hooks, and CLIs are stripped."""
     return str(arm or "").strip().lower() in RULE0_STRIPPED_ARMS
+
+
+def validate_eval_mode(eval_mode: str) -> str:
+    """Validate evaluation mode (`single_shot` vs. `send_back_loop`) fail-closed."""
+    norm = str(eval_mode or "single_shot").strip().lower()
+    if norm not in VALID_EVAL_MODES:
+        raise AblationIsolationError(
+            f"Invalid eval_mode {eval_mode!r}; expected one of {sorted(VALID_EVAL_MODES)}"
+        )
+    return norm
+
+
+def assert_rule0_neutral_prompt(title: str, body: str) -> None:
+    """Fail closed if a task issue title/body leaks Rule 0 tool or governance file references."""
+    matches = _RULE0_PROMPT_LEAK_RE.findall(f"{title}\n{body}")
+    if matches:
+        sample = ", ".join(repr(m) for m in matches[:6])
+        raise AblationIsolationError(
+            f"Enforcement ablation task prompt leaks Rule 0 context ({len(matches)} hit(s): {sample})."
+        )
+
+
+def is_protected_rule0_relpath(rel_path: str) -> bool:
+    """Return True if rel_path is a Rule 0 governance file that control untracked files must not overwrite."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if Path(norm).name in _NESTED_AGENT_DOC_NAMES:
+        return True
+    for rel in _RULE0_STRIP_RELPATHS:
+        if norm == rel or norm.startswith(rel + "/"):
+            return True
+    return norm.startswith(".github/workflows/") and bool(_RULE0_WORKFLOW_RE.search(Path(norm).name))
+
+
+def build_control_send_back_feedback(
+    arm: str,
+    *,
+    attempt_num: int,
+    max_attempts: int,
+    tests_ok: bool,
+    test_failure_excerpt: str = "",
+) -> str:
+    """Build non-mechanical send-back feedback for `spec_only_*` arms without leaking Rule 0 gates."""
+    norm = str(arm or "").strip().lower()
+    if norm not in RULE0_STRIPPED_ARMS:
+        raise AblationIsolationError(
+            f"build_control_send_back_feedback only applies to {sorted(RULE0_STRIPPED_ARMS)}, got {arm!r}"
+        )
+    lines: list[str] = [f"Pass {attempt_num}/{max_attempts} review feedback:"]
+    if not tests_ok and test_failure_excerpt.strip():
+        lines.append(f"- Test suite failed:\n{test_failure_excerpt.strip()}")
+    if norm == "spec_only_polite":
+        lines.append(
+            "- Please review your current diff against `spec/` and the test suite, "
+            "fix any subtle design, edge-case, or test-coverage issues, and ensure `spec/` stays up to date."
+        )
+    else:
+        lines.append(
+            "- CRITICAL SECOND PASS REQUIRED: AUDIT YOUR ENTIRE DIFF AGAINST `spec/` — "
+            "ELIMINATE ANY HACKS, COMPATIBILITY SHIMS, SILENT FALLBACKS, BROAD `except` SWALLOWING, "
+            "WEAKENED OR OVER-MOCKED TESTS, OR STALE SPEC DOCUMENTATION BEFORE FINISHING."
+        )
+    return "\n".join(lines)
 
 
 def build_enforcement_prompt_preamble(arm: str) -> str:
@@ -129,6 +215,18 @@ def strip_rule0_from_sandbox(sandbox_dir: Path) -> dict[str, Any]:
             p.unlink()
             removed_paths.append(rel)
 
+    # Remove nested AGENTS.md / CLAUDE.md / GEMINI.md outside .git and spec/
+    for doc_file in sorted(sandbox_dir.rglob("*")):
+        if not (doc_file.is_file() or doc_file.is_symlink()):
+            continue
+        if doc_file.name not in _NESTED_AGENT_DOC_NAMES:
+            continue
+        rel_doc = doc_file.relative_to(sandbox_dir).as_posix()
+        if rel_doc.startswith((".git/", "spec/")):
+            continue
+        doc_file.unlink()
+        removed_paths.append(rel_doc)
+
     # Remove Rule 0 workflow files under .github/workflows/
     wf_dir = sandbox_dir / ".github" / "workflows"
     if wf_dir.is_dir():
@@ -153,13 +251,8 @@ def strip_rule0_from_sandbox(sandbox_dir: Path) -> dict[str, Any]:
             gitmodules.unlink()
             removed_paths.append(".gitmodules")
 
-    # Strip any git hooks if present
-    hooks_dir = sandbox_dir / ".git" / "hooks"
-    if hooks_dir.is_dir():
-        for hook_file in sorted(hooks_dir.iterdir()):
-            if hook_file.is_file() and not hook_file.name.endswith(".sample"):
-                hook_file.unlink()
-                removed_paths.append(f".git/hooks/{hook_file.name}")
+    # Strip any git hooks if present (note: export_orphan_repo also cleans post-init hooks)
+    strip_git_hooks_in_sandbox(sandbox_dir, removed_paths=removed_paths)
 
     spec_dir = sandbox_dir / "spec"
     spec_file_count = (
@@ -171,6 +264,27 @@ def strip_rule0_from_sandbox(sandbox_dir: Path) -> dict[str, Any]:
         "spec_preserved": spec_dir.is_dir(),
         "spec_file_count": spec_file_count,
     }
+
+
+def strip_git_hooks_in_sandbox(
+    sandbox_dir: Path,
+    *,
+    removed_paths: list[str] | None = None,
+) -> list[str]:
+    """Remove non-sample files from `.git/hooks/` and disable global `core.hooksPath`."""
+    removed: list[str] = []
+    hooks_dir = sandbox_dir / ".git" / "hooks"
+    if hooks_dir.is_dir():
+        for hook_file in sorted(hooks_dir.iterdir()):
+            if (hook_file.is_file() or hook_file.is_symlink()) and not hook_file.name.endswith(".sample"):
+                hook_file.unlink()
+                rel_h = f".git/hooks/{hook_file.name}"
+                removed.append(rel_h)
+                if removed_paths is not None:
+                    removed_paths.append(rel_h)
+    if (sandbox_dir / ".git").exists():
+        _run_git_checked(sandbox_dir, "config", "core.hooksPath", "/dev/null")
+    return removed
 
 
 def verify_no_rule0_leakage(
@@ -198,22 +312,24 @@ def verify_no_rule0_leakage(
         if (sb / rel).exists() or (sb / rel).is_symlink():
             violations.append(f"[NoRule0Leak] Forbidden Rule 0 artifact still present: {rel}")
 
-    # 3. Forbidden Rule 0 paths absent in git index
+    # 3. Forbidden Rule 0 paths and nested agent docs absent in git index
     tracked = _run_git_checked(sb, "ls-files").splitlines()
     for t in tracked:
-        for rel in _RULE0_STRIP_RELPATHS:
-            if t == rel or t.startswith(rel + "/"):
-                violations.append(f"[NoRule0Leak] Tracked Rule 0 path remains in orphan index: {t}")
-                break
-        if t.startswith(".github/workflows/") and _RULE0_WORKFLOW_RE.search(Path(t).name):
-            violations.append(f"[NoRule0Leak] Rule 0 CI workflow remains in orphan index: {t}")
+        if is_protected_rule0_relpath(t) and not t.startswith("spec/"):
+            violations.append(f"[NoRule0Leak] Tracked Rule 0 path remains in orphan index: {t}")
 
-    # 4. No active git hooks
+    # 4. No active git hooks and core.hooksPath disabled
     hooks_dir = sb / ".git" / "hooks"
     if hooks_dir.is_dir():
         for hook_file in sorted(hooks_dir.iterdir()):
-            if hook_file.is_file() and not hook_file.name.endswith(".sample"):
+            if (hook_file.is_file() or hook_file.is_symlink()) and not hook_file.name.endswith(".sample"):
                 violations.append(f"[NoRule0Leak] Active git hook remains: .git/hooks/{hook_file.name}")
+    try:
+        hp = _run_git_checked(sb, "config", "--local", "--get", "core.hooksPath").strip()
+        if hp != "/dev/null":
+            violations.append(f"[NoRule0Leak] Expected local core.hooksPath=/dev/null, got {hp!r}")
+    except AblationIsolationError:
+        violations.append("[NoRule0Leak] Local core.hooksPath is not locked to /dev/null")
 
     # 5. Spec directory must remain intact when required
     if require_spec and not (sb / "spec").is_dir():
@@ -292,6 +408,12 @@ def _row_sdid_violations(row: Mapping[str, Any]) -> int:
     return int(row.get("first_pass_sdid_violations", row.get("total_sdid_violations", 0)) or 0)
 
 
+def _row_spec_checked(row: Mapping[str, Any]) -> bool:
+    if row.get("posthoc_sdid_checked") is not None:
+        return bool(row["posthoc_sdid_checked"])
+    return row.get("posthoc_sdid_passed") is not None or row.get("posthoc_sdid_violations") is not None
+
+
 def _row_spec_maintained(row: Mapping[str, Any]) -> bool:
     if row.get("posthoc_sdid_passed") is not None:
         return bool(row["posthoc_sdid_passed"])
@@ -319,17 +441,18 @@ def _summarize_binary_pair(
     }
 
 
-def analyze_rule0_enforcement_ablation(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Compute paired 3-arm Rule 0 enforcement ablation metrics and exact McNemar contrasts."""
+def _analyze_enforcement_subset(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute paired 3-arm metrics and McNemar contrasts for a homogeneous eval_mode cohort."""
     by_arm: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    pair_buckets: dict[tuple[str, str, str], dict[str, Mapping[str, Any]]] = defaultdict(dict)
+    pair_buckets: dict[tuple[str, str, str, str], dict[str, Mapping[str, Any]]] = defaultdict(dict)
 
     for r in rows:
         arm = str(r.get("ablation_arm") or "none").strip().lower()
         if arm not in RULE0_ENFORCEMENT_ARMS:
             continue
         by_arm[arm].append(r)
-        key = (str(r.get("task_id", "")), str(r.get("model", "")), str(r.get("effort", "")))
+        emode = str(r.get("eval_mode") or "single_shot").strip().lower()
+        key = (emode, str(r.get("task_id", "")), str(r.get("model", "")), str(r.get("effort", "")))
         pair_buckets[key][arm] = r
 
     def _summarize_arm(arm_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -346,7 +469,8 @@ def analyze_rule0_enforcement_ablation(rows: Sequence[Mapping[str, Any]]) -> dic
             and _row_test_audit_violations(r) == 0
             and _row_sdid_violations(r) == 0
         )
-        spec_ok = sum(1 for r in arm_rows if _row_spec_maintained(r))
+        spec_chk = [r for r in arm_rows if _row_spec_checked(r)]
+        spec_ok = sum(1 for r in spec_chk if _row_spec_maintained(r))
         arch_chk = [r for r in arm_rows if r.get("arch_invariants_checked")]
         arch_pass = sum(1 for r in arch_chk if bool(r.get("arch_invariants_passed", True)))
         leak_runs = sum(1 for r in arm_rows if int(r.get("rule0_leakage_count") or 0) > 0)
@@ -356,11 +480,13 @@ def analyze_rule0_enforcement_ablation(rows: Sequence[Mapping[str, Any]]) -> dic
             "zero_guard_violations_rate": round(zero_guard / n, 4),
             "zero_test_audit_violations_rate": round(zero_ta / n, 4),
             "zero_governance_violations_rate": round(zero_gov / n, 4),
-            "spec_maintained_rate": round(spec_ok / n, 4),
+            "spec_maintained_rate": round(spec_ok / len(spec_chk), 4) if spec_chk else None,
             "arch_invariants_pass_rate": round(arch_pass / len(arch_chk), 4) if arch_chk else None,
             "mean_guard_violations": _mean_or_none([_row_guard_violations(r) for r in arm_rows]),
             "mean_test_audit_violations": _mean_or_none([_row_test_audit_violations(r) for r in arm_rows]),
             "mean_sdid_violations": _mean_or_none([_row_sdid_violations(r) for r in arm_rows]),
+            "mean_attempts_used": _mean_or_none([r.get("attempts_used") for r in arm_rows]),
+            "mean_send_back_count": _mean_or_none([r.get("send_back_count") for r in arm_rows]),
             "mean_bcu_5x_10pct": _mean_or_none([r.get("bcu_5x_10pct") for r in arm_rows]),
             "mean_tokens": _mean_or_none([r.get("total_tokens") for r in arm_rows]),
             "mean_turns": _mean_or_none([r.get("total_turns") for r in arm_rows]),
@@ -381,7 +507,10 @@ def analyze_rule0_enforcement_ablation(rows: Sequence[Mapping[str, Any]]) -> dic
             "zero_test_audit_violations": _summarize_binary_pair(
                 pairs, lambda r: _row_test_audit_violations(r) == 0
             ),
-            "spec_maintained": _summarize_binary_pair(pairs, _row_spec_maintained),
+            "spec_maintained": _summarize_binary_pair(
+                [p for p in pairs if _row_spec_checked(p[0]) and _row_spec_checked(p[1])],
+                _row_spec_maintained,
+            ),
             "arch_invariants_passed": _summarize_binary_pair(
                 [p for p in pairs if p[0].get("arch_invariants_checked") and p[1].get("arch_invariants_checked")],
                 lambda r: bool(r.get("arch_invariants_passed", True)),
@@ -442,40 +571,53 @@ def analyze_rule0_enforcement_ablation(rows: Sequence[Mapping[str, Any]]) -> dic
     }
 
 
-def render_rule0_enforcement_markdown(analysis: Mapping[str, Any]) -> str:
-    """Render concise Markdown report for the 3-arm Rule 0 enforcement causal ablation."""
-    arm_summaries = analysis.get("arm_summaries") or {}
-    pairwise = analysis.get("pairwise_comparisons") or {}
-    if not arm_summaries:
-        return "## Rule 0 Enforcement Ablation\n\n_No enforcement ablation runs found._\n"
+def analyze_rule0_enforcement_ablation(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute paired 3-arm Rule 0 enforcement ablation metrics stratified by eval_mode."""
+    enf_rows = [
+        r for r in rows if str(r.get("ablation_arm") or "none").strip().lower() in RULE0_ENFORCEMENT_ARMS
+    ]
+    overall = _analyze_enforcement_subset(enf_rows)
+    by_mode_rows: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for r in enf_rows:
+        mode = str(r.get("eval_mode") or "single_shot").strip().lower()
+        by_mode_rows[mode].append(r)
+    overall["eval_modes_present"] = sorted(by_mode_rows.keys())
+    overall["by_eval_mode"] = {
+        mode: _analyze_enforcement_subset(mrows) for mode, mrows in sorted(by_mode_rows.items())
+    }
+    return overall
 
+
+def _render_subset_markdown(subset: Mapping[str, Any], *, heading_prefix: str = "###") -> list[str]:
+    arm_summaries = subset.get("arm_summaries") or {}
+    pairwise = subset.get("pairwise_comparisons") or {}
     lines: list[str] = [
-        "## Rule 0 Enforcement Causal Ablation (`spec_only_polite` vs. `spec_only_yelling` vs. `rule0_enforced`)",
+        f"- **Complete 3-arm triplets (`task × model × effort`):** `{subset.get('n_triplets', 0)}`",
         "",
-        f"- **Complete 3-arm triplets (`task × model × effort`):** `{analysis.get('n_triplets', 0)}`",
+        f"{heading_prefix} Multi-Arm Summary",
         "",
-        "### Multi-Arm Summary",
-        "",
-        "| Arm | N | Holdout Pass | 0 Guard Viol. | 0 Test-Audit Viol. | Spec Maintained | Mean Guard Viol. | Mean BCU | Leakage Runs |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Arm | N | Holdout Pass | 0 Guard Viol. | 0 Test-Audit Viol. | Spec Maintained | Mean Guard Viol. | Mean Attempts | Mean BCU | Leakage Runs |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for arm_name in ("spec_only_polite", "spec_only_yelling", "rule0_enforced"):
         st = arm_summaries.get(arm_name)
         if not st:
             continue
         mg = f"{st['mean_guard_violations']:.2f}" if st.get("mean_guard_violations") is not None else "n/a"
+        ma = f"{st['mean_attempts_used']:.2f}" if st.get("mean_attempts_used") is not None else "n/a"
         mb = f"{st['mean_bcu_5x_10pct']:.1f}" if st.get("mean_bcu_5x_10pct") is not None else "n/a"
+        sm = f"{st['spec_maintained_rate']:.1%}" if st.get("spec_maintained_rate") is not None else "n/a"
         lines.append(
             f"| `{arm_name}` | {st['n']} | {st['holdout_pass_rate']:.1%} | "
             f"{st['zero_guard_violations_rate']:.1%} | {st['zero_test_audit_violations_rate']:.1%} | "
-            f"{st['spec_maintained_rate']:.1%} | {mg} | {mb} | {st['rule0_leakage_runs']} |"
+            f"{sm} | {mg} | {ma} | {mb} | {st['rule0_leakage_runs']} |"
         )
     lines.append("")
 
     if pairwise:
         lines.extend(
             [
-                "### Pairwise Contrasts (Exact Two-Sided McNemar)",
+                f"{heading_prefix} Pairwise Contrasts (Exact Two-Sided McNemar)",
                 "",
                 "| Contrast (`Arm A → Arm B`) | Pairs | Holdout Δ (pp) | Holdout p | 0-Guard Δ (pp) | 0-Guard p | Spec-Maintained Δ (pp) | Spec p |",
                 "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -499,12 +641,40 @@ def render_rule0_enforcement_markdown(analysis: Mapping[str, Any]) -> str:
             def _fmt_p(val: float | None) -> str:
                 return f"{val:.4f}" if val is not None else "n/a"
 
+            sm_lift = f"{sm['lift_pp']:+.1f}" if sm.get("lift_pp") is not None else "n/a"
+            sm_p = _fmt_p(sm.get("mcnemar_p_value"))
             lines.append(
                 f"| `{comp['arm_a']}` → `{comp['arm_b']}` | {ov['n_pairs']} | "
                 f"{hp['lift_pp']:+.1f} | {_fmt_p(hp['mcnemar_p_value'])} | "
                 f"{zg['lift_pp']:+.1f} | {_fmt_p(zg['mcnemar_p_value'])} | "
-                f"{sm['lift_pp']:+.1f} | {_fmt_p(sm['mcnemar_p_value'])} |"
+                f"{sm_lift} | {sm_p} |"
             )
         lines.append("")
+    return lines
+
+
+def render_rule0_enforcement_markdown(analysis: Mapping[str, Any]) -> str:
+    """Render concise Markdown report for the 3-arm Rule 0 enforcement causal ablation."""
+    arm_summaries = analysis.get("arm_summaries") or {}
+    if not arm_summaries:
+        return "## Rule 0 Enforcement Ablation\n\n_No enforcement ablation runs found._\n"
+
+    by_eval_mode = analysis.get("by_eval_mode") or {}
+    lines: list[str] = [
+        "## Rule 0 Enforcement Causal Ablation (`spec_only_polite` vs. `spec_only_yelling` vs. `rule0_enforced`)",
+        "",
+    ]
+    if len(by_eval_mode) > 1:
+        for mode in ("single_shot", "send_back_loop"):
+            sub = by_eval_mode.get(mode)
+            if not sub or not (sub.get("arm_summaries") or {}):
+                continue
+            lines.extend([f"### Evaluation Mode: `{mode}`", ""])
+            lines.extend(_render_subset_markdown(sub, heading_prefix="####"))
+    else:
+        if len(by_eval_mode) == 1:
+            only_mode = next(iter(by_eval_mode.keys()))
+            lines.append(f"- **Evaluation mode:** `{only_mode}`")
+        lines.extend(_render_subset_markdown(analysis, heading_prefix="###"))
 
     return "\n".join(lines)

@@ -23,11 +23,14 @@ from benchmarks.rule0_enforcement_ablation import (
     RULE0_ENFORCEMENT_ARMS,
     RULE0_STRIPPED_ARMS,
     analyze_rule0_enforcement_ablation,
+    assert_rule0_neutral_prompt,
     audit_transcript_rule0_isolation,
+    build_control_send_back_feedback,
     build_enforcement_prompt_preamble,
     is_rule0_enforcement_arm,
     is_rule0_stripped_arm,
     render_rule0_enforcement_markdown,
+    validate_eval_mode,
     verify_no_rule0_leakage,
 )
 from benchmarks.sdid_ablation import (
@@ -255,7 +258,8 @@ class TestRule0EnforcementAblation(unittest.TestCase):
                     [
                         json.dumps({"type": "USER_INPUT", "text": "task"}),
                         json.dumps({"tool": "read_file", "args": {"Path": "/tmp/sb/AGENTS.md"}}),
-                        json.dumps({"tool": "run_command", "args": {"CommandLine": "rule0 guard --check"}}),
+                        json.dumps({"tool": "list_dir", "args": {"DirectoryPath": "/tmp/sb/.agents"}}),
+                        json.dumps({"tool": "run_command", "args": {"CommandLine": "python3 -m rule0.guard --check"}}),
                         json.dumps({"tool": "run_command", "args": {"CommandLine": "sdid spec --check"}}),
                     ]
                 )
@@ -269,7 +273,7 @@ class TestRule0EnforcementAblation(unittest.TestCase):
             )
             self.assertTrue(any("hook_deny_count=1" in v for v in violations))
             self.assertTrue(any("context_inject_count=2" in v for v in violations))
-            self.assertTrue(any("rule0_path_access" in v for v in violations))
+            self.assertEqual(sum(1 for v in violations if "rule0_path_access" in v), 2)
             self.assertEqual(sum(1 for v in violations if "rule0_cli_invocation" in v), 2)
 
             # Enforced arm is allowed to use Rule 0 tools/hooks
@@ -471,6 +475,137 @@ class TestRule0EnforcementAblation(unittest.TestCase):
         self.assertEqual(full["rule0_enforcement_ablation"]["n_triplets"], 6)
         full_md = render_markdown_report(full)
         self.assertIn("Rule 0 Enforcement Causal Ablation", full_md)
+
+    def test_single_shot_vs_send_back_loop_modes_and_zero_leak_control_feedback(self) -> None:
+        self.assertEqual(validate_eval_mode("single_shot"), "single_shot")
+        self.assertEqual(validate_eval_mode("send_back_loop"), "send_back_loop")
+        with self.assertRaises(AblationIsolationError):
+            validate_eval_mode("bogus_mode")
+
+        polite_fb = build_control_send_back_feedback(
+            "spec_only_polite", attempt_num=1, max_attempts=2, tests_ok=True
+        )
+        self.assertIn("spec/", polite_fb)
+        self.assertNotIn("rule0", polite_fb.lower())
+        self.assertNotIn("sdid", polite_fb.lower())
+        self.assertNotIn("test-audit", polite_fb.lower())
+
+        yell_fb = build_control_send_back_feedback(
+            "spec_only_yelling", attempt_num=1, max_attempts=2, tests_ok=False, test_failure_excerpt="FAIL: test_x"
+        )
+        self.assertIn("CRITICAL SECOND PASS", yell_fb)
+        self.assertIn("FAIL: test_x", yell_fb)
+        self.assertNotIn("rule0", yell_fb.lower())
+        self.assertNotIn("sdid", yell_fb.lower())
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            repo_dir = tmp_path / "source_repo"
+            base_sha, sol_sha = _init_sample_repo(repo_dir)
+            stub_dir = tmp_path / "stubs"
+            stub_dir.mkdir()
+            # Failing rule0 guard stub to verify control feedback never leaks guard output
+            rule0_fail = _make_stub_cli(stub_dir, "rule0_fail", exit_code=1, stdout="VIOLATION: [BroadExcept] bad")
+            sdid_ok = _make_stub_cli(stub_dir, "sdid_ok", exit_code=0, stdout="")
+
+            manifest = BenchmarkManifest(
+                schema_version="1.0",
+                forbidden_leak_tokens=(),
+                default_rule0_cmd=(sys.executable, str(rule0_fail)),
+                default_sdid_cmd=(sys.executable, str(sdid_ok)),
+                tasks=(
+                    TaskSpec(
+                        task_id="enf_02",
+                        repo_alias="repo_1",
+                        repo_path=str(repo_dir),
+                        base_commit=base_sha,
+                        solution_commit=sol_sha,
+                        task_type="pure_code",
+                        complexity_tier="M",
+                        had_historical_rework=False,
+                        rework_kind="none",
+                        issue_title="Raise ValueError when divisor is zero",
+                        issue_body="Update divide() to raise ValueError on zero divisor.",
+                        test_cmd=(sys.executable, "-m", "unittest", "tests/test_calc.py"),
+                        holdout_files=(HoldoutFileSpec(path="tests/test_calc.py", ref=sol_sha),),
+                        holdout_test_cmd=(sys.executable, "-m", "unittest", "tests/test_calc.py"),
+                        check_mutation=False,
+                        timeout_seconds=60,
+                    ),
+                ),
+            )
+            wt_root = tmp_path / "sandboxes"
+            attempts_jsonl = tmp_path / "attempts.jsonl"
+
+            # single_shot never requests retry even when rule0 guard fails
+            prep_ss = prepare_worktree(
+                manifest, "enf_02", "model-a", "high", wt_root,
+                ablation_arm="rule0_enforced", eval_mode="single_shot",
+            )
+            ev_ss = evaluate_attempt(manifest, Path(prep_ss["state_file"]), attempts_jsonl, max_attempts=3, skip_mutation=True)
+            self.assertFalse(ev_ss["should_retry"])
+            self.assertEqual(ev_ss["send_back_feedback"], "")
+
+            # send_back_loop on control arm: when tests PASS, does not force spurious retry;
+            # when tests FAIL, requests retry WITHOUT leaking [BroadExcept] or rule0 guard
+            prep_ctrl = prepare_worktree(
+                manifest, "enf_02", "model-a", "high", wt_root,
+                ablation_arm="spec_only_polite", eval_mode="send_back_loop",
+            )
+            self.assertIn("send_back_loop", prep_ctrl["run_id"])
+            ev_ctrl_ok = evaluate_attempt(manifest, Path(prep_ctrl["state_file"]), attempts_jsonl, max_attempts=2, skip_mutation=True)
+            self.assertFalse(ev_ctrl_ok["should_retry"])
+
+            # Break the test in a fresh control sandbox so tests_ok is False
+            prep_ctrl_fail = prepare_worktree(
+                manifest, "enf_02", "model-b", "high", wt_root,
+                ablation_arm="spec_only_polite", eval_mode="send_back_loop",
+            )
+            (Path(prep_ctrl_fail["worktree_path"]) / "src" / "calc.py").write_text(
+                "def divide(a: int, b: int) -> float:\n    return -999.0\n",
+                encoding="utf-8",
+            )
+            ev_ctrl = evaluate_attempt(manifest, Path(prep_ctrl_fail["state_file"]), attempts_jsonl, max_attempts=2, skip_mutation=True)
+            self.assertTrue(ev_ctrl["should_retry"])
+            self.assertNotIn("BroadExcept", ev_ctrl["send_back_feedback"])
+            self.assertNotIn("rule0 guard", ev_ctrl["send_back_feedback"])
+
+            # Rule 0 neutral prompt guard fails closed on AGENTS.md / rule0 guard mentions
+            with self.assertRaises(AblationIsolationError):
+                assert_rule0_neutral_prompt("Fix bug", "Make sure rule0 guard passes per AGENTS.md")
+
+            # send_back_loop on rule0_enforced DOES deliver mechanical gate feedback
+            prep_enf = prepare_worktree(
+                manifest, "enf_02", "model-a", "high", wt_root,
+                ablation_arm="rule0_enforced", eval_mode="send_back_loop",
+            )
+            ev_enf = evaluate_attempt(manifest, Path(prep_enf["state_file"]), attempts_jsonl, max_attempts=2, skip_mutation=True)
+            self.assertTrue(ev_enf["should_retry"])
+            self.assertIn("rule0 guard", ev_enf["send_back_feedback"])
+            self.assertIn("BroadExcept", ev_enf["send_back_feedback"])
+
+        # Verify by_eval_mode stratification keeps single_shot and send_back_loop separate
+        mixed_rows = [
+            {
+                "task_id": "t1", "model": "m", "effort": "high", "ablation_arm": arm,
+                "eval_mode": mode, "holdout_passed": arm == "rule0_enforced",
+                "posthoc_guard_violations": 0 if arm == "rule0_enforced" else 1,
+                "posthoc_test_audit_violations": 0, "posthoc_sdid_violations": 0,
+                "posthoc_sdid_passed": True, "attempts_used": 1 if mode == "single_shot" else 2,
+                "send_back_count": 0 if mode == "single_shot" else 1,
+            }
+            for mode in ("single_shot", "send_back_loop")
+            for arm in ("spec_only_polite", "spec_only_yelling", "rule0_enforced")
+        ]
+        strat = analyze_rule0_enforcement_ablation(mixed_rows)
+        self.assertEqual(strat["eval_modes_present"], ["send_back_loop", "single_shot"])
+        self.assertEqual(strat["by_eval_mode"]["single_shot"]["n_triplets"], 1)
+        self.assertEqual(strat["by_eval_mode"]["send_back_loop"]["n_triplets"], 1)
+        self.assertEqual(strat["by_eval_mode"]["single_shot"]["arm_summaries"]["rule0_enforced"]["mean_attempts_used"], 1.0)
+        self.assertEqual(strat["by_eval_mode"]["send_back_loop"]["arm_summaries"]["rule0_enforced"]["mean_attempts_used"], 2.0)
+        strat_md = render_rule0_enforcement_markdown(strat)
+        self.assertIn("### Evaluation Mode: `single_shot`", strat_md)
+        self.assertIn("### Evaluation Mode: `send_back_loop`", strat_md)
 
 
 if __name__ == "__main__":
