@@ -36,6 +36,11 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
+from benchmarks.rule0_enforcement_ablation import (
+    build_enforcement_prompt_preamble,
+    is_rule0_enforcement_arm,
+    is_rule0_stripped_arm,
+)
 from benchmarks.sdid_ablation import (
     PROSE_DESIGN_DOC_FILENAME,
     VALID_ABLATION_ARMS,
@@ -533,6 +538,7 @@ def prepare_worktree(
                 wt_dir,
                 strip_sdid=is_sdid_stripped_arm(arm_norm),
                 prose_design_doc_only=(arm_norm == "prose_design_doc_only"),
+                strip_rule0=is_rule0_stripped_arm(arm_norm),
             )
         except AblationIsolationError as exc:
             raise HarnessError(str(exc)) from exc
@@ -549,8 +555,10 @@ def prepare_worktree(
     if src_venv.is_dir() and not wt_venv.exists() and not wt_venv.is_symlink():
         wt_venv.symlink_to(src_venv)
 
-    # Write clean zero-future-hint prompt file (strictly SDID-neutral for stripped arms)
-    if arm_norm == "no_sdid":
+    # Write clean zero-future-hint prompt file (strictly isolated per arm)
+    if is_rule0_enforcement_arm(arm_norm):
+        standards_line = build_enforcement_prompt_preamble(arm_norm)
+    elif arm_norm == "no_sdid":
         standards_line = (
             "Follow repository coding and testing standards (`AGENTS.md` and `.agents/rule0.json` if present).\n"
         )
@@ -575,11 +583,16 @@ def prepare_worktree(
         if active_ctx:
             active_ctx_block = f"\n---\n\n## Pre-Surfaced Architecture & Spec Context\n\n{active_ctx}\n"
 
+    finish_line = (
+        "Do NOT commit or push; leave your changes in the working tree for evaluation.\n\n"
+        if is_rule0_stripped_arm(arm_norm)
+        else "Do NOT commit or push; leave your changes in the working tree so mechanical gates can evaluate them.\n\n"
+    )
     prompt_text = (
         f"# Historical Task Prompt ({task.task_id})\n\n"
         f"Implement the following task in the repository at the current checked-out commit.\n"
         f"{standards_line}"
-        f"Do NOT commit or push; leave your changes in the working tree so mechanical gates can evaluate them.\n\n"
+        f"{finish_line}"
         f"---\n\n"
         f"## Issue Title\n{task.issue_title}\n\n"
         f"## Issue Description\n{task.issue_body.strip()}\n"
@@ -1316,7 +1329,7 @@ def evaluate_holdout(
     sandbox_base_commit = state.get("sandbox_base_commit") or base_commit
     ablation_arm = str(state.get("ablation_arm") or "default")
 
-    _, sdid_cmd_ext, py_exe = _resolve_repo_tool_cmds(task, manifest, wt_dir)
+    rule0_cmd_ext, sdid_cmd_ext, py_exe = _resolve_repo_tool_cmds(task, manifest, wt_dir)
     diff_stats = _collect_diff_stats(wt_dir, sandbox_base_commit)
     candidate_files = set(diff_stats["_changed_files_internal"])
 
@@ -1379,6 +1392,97 @@ def evaluate_holdout(
             dest = holdout_wt / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(content_bytes)
+
+        # Blinded post-hoc mechanical audit on unstripped holdout_wt (BEFORE overlaying future holdout tests)
+        posthoc_audit: dict[str, Any] = {}
+        if is_rule0_enforcement_arm(ablation_arm):
+            ph_diff_stats = _collect_diff_stats(holdout_wt, base_commit)
+            ph_changed_set = set(ph_diff_stats["_changed_files_internal"])
+
+            g_rc, g_out, g_err, _, g_to = _run_cmd(
+                [
+                    *rule0_cmd_ext,
+                    "guard",
+                    "--repo-root",
+                    str(holdout_wt),
+                    "--check-diff",
+                    "--base-ref",
+                    base_commit,
+                    "--no-cache",
+                ],
+                cwd=holdout_wt,
+                timeout=task.timeout_seconds,
+            )
+            g_comb = f"{g_out}\n{g_err}".strip()
+            g_rules = _extract_rule_codes(g_comb) if g_rc != 0 else []
+            ph_guard_ok = g_rc == 0 and not g_to
+            ph_guard_v = len(g_rules) if g_rules else (0 if ph_guard_ok else 1)
+
+            ta_rc, ta_out, ta_err, _, ta_to = _run_cmd(
+                [
+                    *rule0_cmd_ext,
+                    "test-audit",
+                    "--repo-root",
+                    str(holdout_wt),
+                    "--check-static",
+                    "--check-diff",
+                    "--base-ref",
+                    base_commit,
+                    "--json",
+                ],
+                cwd=holdout_wt,
+                timeout=task.timeout_seconds,
+            )
+            ta_json = _parse_json_output(ta_out)
+            ph_ta_rules: list[str] = []
+            if ta_json is not None:
+                for v in ta_json.get("diff_violations", []):
+                    ph_ta_rules.extend(_extract_rule_codes(str(v)) or ["TestDiffViolation"])
+                for bucket_key in ("static_violations", "quality_violations"):
+                    for v in ta_json.get(bucket_key, []):
+                        v_str = str(v)
+                        if any(rel in v_str for rel in ph_changed_set):
+                            ph_ta_rules.extend(_extract_rule_codes(v_str) or ["TestStaticViolation"])
+                ph_ta_ok = (len(ph_ta_rules) == 0) and not ta_to
+            else:
+                ph_ta_rules = _extract_rule_codes(f"{ta_out}\n{ta_err}") if ta_rc != 0 else []
+                ph_ta_ok = ta_rc == 0 and not ta_to
+            ph_ta_v = len(ph_ta_rules) if ph_ta_rules else (0 if ph_ta_ok else 1)
+
+            ph_sdid_ok = True
+            ph_sdid_v = 0
+            if sdid_cmd_ext is not None and (holdout_wt / "spec").is_dir():
+                s_cmd = [
+                    *sdid_cmd_ext,
+                    "spec",
+                    "--repo-root",
+                    str(holdout_wt),
+                    "--check",
+                    "--check-index-fresh",
+                    "--base-ref",
+                    base_commit,
+                    "--no-cache",
+                ]
+                s_rc, s_out, s_err, _, s_to = _run_cmd(s_cmd, cwd=holdout_wt, timeout=task.timeout_seconds)
+                if s_rc == 2 and "unrecognized arguments" in (s_out + s_err):
+                    s_rc, s_out, s_err, _, s_to = _run_cmd(
+                        [*sdid_cmd_ext, "spec", "--repo-root", str(holdout_wt), "--check", "--no-cache"],
+                        cwd=holdout_wt,
+                        timeout=task.timeout_seconds,
+                    )
+                ph_sdid_ok = s_rc == 0 and not s_to
+                if not ph_sdid_ok:
+                    s_rules = _extract_rule_codes(f"{s_out}\n{s_err}")
+                    ph_sdid_v = len(s_rules) if s_rules else 1
+
+            posthoc_audit = {
+                "posthoc_guard_passed": ph_guard_ok,
+                "posthoc_guard_violations": ph_guard_v,
+                "posthoc_test_audit_passed": ph_ta_ok,
+                "posthoc_test_audit_violations": ph_ta_v,
+                "posthoc_sdid_passed": ph_sdid_ok,
+                "posthoc_sdid_violations": ph_sdid_v,
+            }
 
         # Overlay independent holdout / post-rework test files from future commits
         overlay_count = 0
@@ -1457,6 +1561,7 @@ def evaluate_holdout(
             "solution_file_jaccard": solution_file_jaccard,
             "solution_file_recall": solution_file_recall,
             "rework_file_overlap": rework_file_overlap,
+            **posthoc_audit,
         }
         state["holdout"] = result
         _atomic_write_json(state_file, state)
@@ -1608,6 +1713,18 @@ def finalize_run(
         "arch_invariants_checked": bool(holdout.get("arch_invariants_checked", False)),
         "arch_invariants_passed": bool(holdout.get("arch_invariants_passed", True)),
         "arch_invariant_violations": list(holdout.get("arch_invariant_violations", [])),
+        **(
+            {
+                "posthoc_guard_passed": bool(holdout["posthoc_guard_passed"]),
+                "posthoc_guard_violations": int(holdout["posthoc_guard_violations"]),
+                "posthoc_test_audit_passed": bool(holdout["posthoc_test_audit_passed"]),
+                "posthoc_test_audit_violations": int(holdout["posthoc_test_audit_violations"]),
+                "posthoc_sdid_passed": bool(holdout["posthoc_sdid_passed"]),
+                "posthoc_sdid_violations": int(holdout["posthoc_sdid_violations"]),
+            }
+            if "posthoc_guard_violations" in holdout
+            else {}
+        ),
         "solution_file_jaccard": float(holdout.get("solution_file_jaccard", 0.0)),
         "solution_file_recall": float(holdout.get("solution_file_recall", 0.0)),
         "rework_file_overlap": float(holdout.get("rework_file_overlap", 0.0)),
