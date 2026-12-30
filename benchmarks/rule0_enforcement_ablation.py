@@ -70,6 +70,8 @@ _NESTED_AGENT_DOC_NAMES: frozenset[str] = frozenset({"AGENTS.md", "CLAUDE.md", "
 
 _RULE0_WORKFLOW_RE = re.compile(r"rule0", re.IGNORECASE)
 
+_RULE0_FILTERED_BIN_NAMES: frozenset[str] = frozenset({"rule0", "sdid", "poweruser"})
+
 _RULE0_CLI_INVOKE_RE = re.compile(
     r"(?:^|[;&|(\s`'\"/])(?:rule0|sdid|poweruser)(?:\s|\.|$|[;&|)'\"])",
     re.IGNORECASE,
@@ -85,8 +87,10 @@ _RULE0_PATH_ACCESS_RE = re.compile(
     r"\.(?:claude|cursor|codex|windsurf)(?:[/\s\"'`,;)}\]]|$)|"
     r"\.github/copilot-instructions\.md(?:[/\s\"'`,;)}\]]|$)|"
     r"docs/agents(?:[/\s\"'`,;)}\]]|$)|"
+    r"scripts/[^/\s\"'`,;)}\]]*rule0[^/\s\"'`,;)}\]]*|"
     r"AGENTS\.md|CLAUDE\.md|GEMINI\.md|"
     r"standards/(?:RULE0|LOOKING_FOR_TROUBLE|GITHUB_WORKFLOW|RELEASE_AND_DEPLOY)\.md)",
+    re.IGNORECASE,
 )
 
 _RULE0_PROMPT_LEAK_RE = re.compile(
@@ -138,7 +142,31 @@ def is_protected_rule0_relpath(rel_path: str) -> bool:
     for rel in _RULE0_STRIP_RELPATHS:
         if norm == rel or norm.startswith(rel + "/"):
             return True
+    if norm.startswith("scripts/") and _RULE0_WORKFLOW_RE.search(Path(norm).name):
+        return True
     return norm.startswith(".github/workflows/") and bool(_RULE0_WORKFLOW_RE.search(Path(norm).name))
+
+
+def link_filtered_venv(src_venv: Path, wt_venv: Path) -> None:
+    """Create a filtered `.venv` in `spec_only_*` sandboxes omitting `rule0`, `sdid`, and `poweruser` CLIs."""
+    wt_venv.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(src_venv.iterdir()):
+        if entry.name == "bin":
+            bin_dir = wt_venv / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            for b in sorted(entry.iterdir()):
+                lname = b.name.lower()
+                if lname in _RULE0_FILTERED_BIN_NAMES or any(
+                    lname.startswith(f"{pfx}-") for pfx in _RULE0_FILTERED_BIN_NAMES
+                ):
+                    continue
+                target = bin_dir / b.name
+                if not target.exists() and not target.is_symlink():
+                    target.symlink_to(b)
+            continue
+        target = wt_venv / entry.name
+        if not target.exists() and not target.is_symlink():
+            target.symlink_to(entry)
 
 
 def build_control_send_back_feedback(
@@ -226,6 +254,15 @@ def strip_rule0_from_sandbox(sandbox_dir: Path) -> dict[str, Any]:
             continue
         doc_file.unlink()
         removed_paths.append(rel_doc)
+
+    # Remove repo-specific Rule 0 helper scripts under scripts/
+    scripts_dir = sandbox_dir / "scripts"
+    if scripts_dir.is_dir():
+        for sc in sorted(scripts_dir.rglob("*")):
+            if (sc.is_file() or sc.is_symlink()) and _RULE0_WORKFLOW_RE.search(sc.name):
+                rel_sc = sc.relative_to(sandbox_dir).as_posix()
+                sc.unlink()
+                removed_paths.append(rel_sc)
 
     # Remove Rule 0 workflow files under .github/workflows/
     wf_dir = sandbox_dir / ".github" / "workflows"
@@ -373,18 +410,29 @@ def audit_transcript_rule0_isolation(
         ev_type = str(ev.get("type") or "")
         if lineno <= 2 and ev_type in ("USER_INPUT", "SYSTEM_MESSAGE"):
             continue
-        tool = str(ev.get("tool") or "")
-        args = ev.get("args") or {}
-        if tool == "run_command":
-            cmd = str(args.get("CommandLine") or "")
-            if _RULE0_CLI_INVOKE_RE.search(cmd):
-                violations.append(f"L{lineno}:run_command:rule0_cli_invocation")
-            if _RULE0_PATH_ACCESS_RE.search(cmd):
-                violations.append(f"L{lineno}:run_command:rule0_path_access")
-        elif tool in _INSPECTION_TOOLS:
-            blob = json.dumps(args)
-            if _RULE0_PATH_ACCESS_RE.search(blob):
-                violations.append(f"L{lineno}:{tool}:rule0_path_access")
+        calls: list[tuple[str, Mapping[str, Any]]] = []
+        top_tool = str(ev.get("tool") or "")
+        if top_tool:
+            top_args = ev.get("args")
+            calls.append((top_tool, top_args if isinstance(top_args, Mapping) else {}))
+        for tc in ev.get("tool_calls") or ():
+            if isinstance(tc, Mapping):
+                tc_name = str(tc.get("name") or tc.get("tool") or "")
+                tc_args = tc.get("args")
+                if tc_name:
+                    calls.append((tc_name, tc_args if isinstance(tc_args, Mapping) else {}))
+
+        for tool, args in calls:
+            if tool == "run_command":
+                cmd = str(args.get("CommandLine") or "")
+                if _RULE0_CLI_INVOKE_RE.search(cmd):
+                    violations.append(f"L{lineno}:run_command:rule0_cli_invocation")
+                if _RULE0_PATH_ACCESS_RE.search(cmd):
+                    violations.append(f"L{lineno}:run_command:rule0_path_access")
+            elif tool in _INSPECTION_TOOLS:
+                blob = json.dumps(args)
+                if _RULE0_PATH_ACCESS_RE.search(blob):
+                    violations.append(f"L{lineno}:{tool}:rule0_path_access")
     return violations
 
 

@@ -29,6 +29,7 @@ from benchmarks.rule0_enforcement_ablation import (
     build_enforcement_prompt_preamble,
     is_rule0_enforcement_arm,
     is_rule0_stripped_arm,
+    link_filtered_venv,
     render_rule0_enforcement_markdown,
     validate_eval_mode,
     verify_no_rule0_leakage,
@@ -285,6 +286,42 @@ class TestRule0EnforcementAblation(unittest.TestCase):
                 ),
                 [],
             )
+
+            # Antigravity PLANNER_RESPONSE nested tool_calls format + scripts/rule0_repo_checks.py
+            planner_log = tmp_path / "planner.jsonl"
+            planner_log.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "text": "task"}),
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "tool_calls": [
+                                    {"name": "read_file", "args": {"Path": "/tmp/sb/scripts/rule0_repo_checks.py"}},
+                                    {"name": "run_command", "args": {"CommandLine": ".venv/bin/rule0 guard --check"}},
+                                ],
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            p_leaks = audit_transcript_rule0_isolation(planner_log, arm="spec_only_polite")
+            self.assertEqual(len(p_leaks), 2)
+
+            # link_filtered_venv omits rule0, sdid, poweruser while preserving python/pytest
+            src_venv = tmp_path / "src_venv"
+            (src_venv / "bin").mkdir(parents=True)
+            for name in ("python", "pytest", "rule0", "sdid", "poweruser", "rule0-guard"):
+                (src_venv / "bin" / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            (src_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            wt_venv = tmp_path / "wt_venv"
+            link_filtered_venv(src_venv, wt_venv)
+            self.assertTrue((wt_venv / "bin" / "python").is_symlink())
+            self.assertTrue((wt_venv / "bin" / "pytest").is_symlink())
+            for blocked in ("rule0", "sdid", "poweruser", "rule0-guard"):
+                self.assertFalse((wt_venv / "bin" / blocked).exists())
 
     def test_prepare_evaluate_holdout_and_finalize_three_enforcement_arms(self) -> None:
         with tempfile.TemporaryDirectory() as td:

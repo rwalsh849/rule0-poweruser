@@ -44,6 +44,7 @@ from benchmarks.rule0_enforcement_ablation import (
     is_protected_rule0_relpath,
     is_rule0_enforcement_arm,
     is_rule0_stripped_arm,
+    link_filtered_venv,
     validate_eval_mode,
 )
 from benchmarks.sdid_ablation import (
@@ -570,10 +571,14 @@ def prepare_worktree(
 
     # Forward source repo's local .venv into detached sandboxes when present so repo-configured
     # checks invoking .venv/bin/python work without mutating the live repository.
+    # For Rule 0-stripped control arms, build a filtered `.venv` excluding `rule0`/`sdid`/`poweruser` CLIs.
     src_venv = repo_dir / ".venv"
     wt_venv = wt_dir / ".venv"
     if src_venv.is_dir() and not wt_venv.exists() and not wt_venv.is_symlink():
-        wt_venv.symlink_to(src_venv)
+        if is_rule0_stripped_arm(arm_norm):
+            link_filtered_venv(src_venv, wt_venv)
+        else:
+            wt_venv.symlink_to(src_venv)
 
     # Write clean zero-future-hint prompt file (strictly isolated per arm)
     if is_rule0_enforcement_arm(arm_norm):

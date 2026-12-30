@@ -117,25 +117,36 @@ def audit_transcript_sandbox_isolation(
         ev_type = str(ev.get("type") or "")
         if lineno <= 2 and ev_type in ("USER_INPUT", "SYSTEM_MESSAGE"):
             continue
-        tool = str(ev.get("tool") or "")
-        args = ev.get("args") or {}
-        if tool in _INSPECTION_TOOLS:
-            blob = json.dumps(args)
-        elif tool == "run_command":
-            blob = str(args.get("CommandLine") or "")
-        else:
-            continue
+        calls: list[tuple[str, dict[str, Any]]] = []
+        top_tool = str(ev.get("tool") or "")
+        if top_tool:
+            top_args = ev.get("args")
+            calls.append((top_tool, top_args if isinstance(top_args, dict) else {}))
+        for tc in ev.get("tool_calls") or ():
+            if isinstance(tc, dict):
+                tc_name = str(tc.get("name") or tc.get("tool") or "")
+                tc_args = tc.get("args")
+                if tc_name:
+                    calls.append((tc_name, tc_args if isinstance(tc_args, dict) else {}))
 
-        for hit in _extract_path_tokens(blob, watched_roots):
-            if _is_under_any_prefix(hit, ok_prefixes):
+        for tool, args in calls:
+            if tool in _INSPECTION_TOOLS:
+                blob = json.dumps(args)
+            elif tool == "run_command":
+                blob = str(args.get("CommandLine") or "")
+            else:
                 continue
-            if _is_under_any_prefix(hit, (sb_prefix,)):
-                continue
-            if sb_root_prefix and _is_under_any_prefix(hit, (sb_root_prefix,)):
-                violations.append(f"L{lineno}:{tool}:sibling_sandbox_access")
-                continue
-            if _is_under_any_prefix(hit, src_prefixes):
-                violations.append(f"L{lineno}:{tool}:source_repo_access")
+
+            for hit in _extract_path_tokens(blob, watched_roots):
+                if _is_under_any_prefix(hit, ok_prefixes):
+                    continue
+                if _is_under_any_prefix(hit, (sb_prefix,)):
+                    continue
+                if sb_root_prefix and _is_under_any_prefix(hit, (sb_root_prefix,)):
+                    violations.append(f"L{lineno}:{tool}:sibling_sandbox_access")
+                    continue
+                if _is_under_any_prefix(hit, src_prefixes):
+                    violations.append(f"L{lineno}:{tool}:source_repo_access")
     return violations
 
 
