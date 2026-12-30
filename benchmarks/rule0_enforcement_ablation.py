@@ -44,6 +44,8 @@ RULE0_STRIPPED_ARMS: frozenset[str] = frozenset(
 
 VALID_EVAL_MODES: frozenset[str] = frozenset({"single_shot", "send_back_loop"})
 
+_DEFAULT_RUBRIC_THRESHOLD: float = 0.75
+
 _RULE0_STRIP_RELPATHS: tuple[str, ...] = (
     "AGENTS.md",
     "CLAUDE.md",
@@ -468,6 +470,58 @@ def _row_spec_maintained(row: Mapping[str, Any]) -> bool:
     return _row_sdid_violations(row) == 0
 
 
+def reconcile_posthoc_enforcement_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize single-attempt Rule 0 enforcement rows to use unstripped post-hoc gate results.
+
+    In `spec_only_polite` / `spec_only_yelling` sandboxes, stripping `AGENTS.md`, `.agents/rule0.json`,
+    and `scripts/*rule0*` causes worktree-local `sdid`/`guard` checks to fail on missing stripped files.
+    When blinded unstripped `posthoc_*` results exist on a 1-attempt enforcement run, replace the
+    stripped-worktree `first_pass_*` and `final_gates_passed` fields with the canonical unstripped
+    post-hoc oracle symmetrically across all 3 arms so reports and analyzers compare apples to apples.
+    """
+    out = dict(row)
+    arm = str(out.get("ablation_arm") or "none").strip().lower()
+    if arm not in RULE0_ENFORCEMENT_ARMS:
+        return out
+    if "posthoc_guard_passed" not in out or "posthoc_guard_violations" not in out:
+        return out
+
+    ph_g_ok = bool(out["posthoc_guard_passed"])
+    ph_g_v = int(out["posthoc_guard_violations"])
+    ph_ta_ok = bool(out.get("posthoc_test_audit_passed", True))
+    ph_ta_v = int(out.get("posthoc_test_audit_violations", 0))
+    ph_sdid_checked = _row_spec_checked(out)
+    ph_sdid_ok = bool(out.get("posthoc_sdid_passed", True)) if ph_sdid_checked else True
+    ph_sdid_v = int(out.get("posthoc_sdid_violations", 0)) if ph_sdid_checked else 0
+    ph_total_v = ph_g_v + ph_ta_v + ph_sdid_v
+
+    attempts_used = int(out.get("attempts_used") or 1)
+    if attempts_used <= 1:
+        tests_ok = bool(out.get("first_pass_tests_ok", True))
+        gates_ok = ph_g_ok and ph_ta_ok and ph_sdid_ok and tests_ok
+        out["first_pass_gates_passed"] = gates_ok
+        out["first_pass_guard_violations"] = ph_g_v
+        out["first_pass_test_audit_violations"] = ph_ta_v
+        out["first_pass_sdid_violations"] = ph_sdid_v
+        out["first_pass_violations"] = ph_total_v
+        out["total_guard_violations"] = ph_g_v
+        out["total_test_audit_violations"] = ph_ta_v
+        out["total_sdid_violations"] = ph_sdid_v
+        out["total_governance_violations"] = ph_total_v
+        out["final_gates_passed"] = gates_ok
+
+        holdout_passed = bool(out.get("holdout_passed", False))
+        holdout_pass_rate = float(out.get("holdout_pass_rate", 1.0 if holdout_passed else 0.0))
+        rubric_mean = out.get("rubric_mean")
+        rubric_failed = rubric_mean is not None and float(rubric_mean) < _DEFAULT_RUBRIC_THRESHOLD
+        out["is_underpowered"] = (not gates_ok) or (not holdout_passed) or rubric_failed
+        components = [1.0 if gates_ok else 0.0, holdout_pass_rate]
+        if rubric_mean is not None:
+            components.append(float(rubric_mean))
+        out["completeness_score"] = round(sum(components) / len(components), 4)
+    return out
+
+
 def _summarize_binary_pair(
     pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
     predicate: Any,
@@ -536,6 +590,7 @@ def _analyze_enforcement_subset(rows: Sequence[Mapping[str, Any]]) -> dict[str, 
             "mean_attempts_used": _mean_or_none([r.get("attempts_used") for r in arm_rows]),
             "mean_send_back_count": _mean_or_none([r.get("send_back_count") for r in arm_rows]),
             "mean_bcu_5x_10pct": _mean_or_none([r.get("bcu_5x_10pct") for r in arm_rows]),
+            "mean_solution_file_jaccard": _mean_or_none([r.get("solution_file_jaccard") for r in arm_rows]),
             "mean_tokens": _mean_or_none([r.get("total_tokens") for r in arm_rows]),
             "mean_turns": _mean_or_none([r.get("total_turns") for r in arm_rows]),
             "mean_elapsed_s": _mean_or_none([r.get("total_elapsed_seconds") for r in arm_rows]),
@@ -644,21 +699,31 @@ def _render_subset_markdown(subset: Mapping[str, Any], *, heading_prefix: str = 
         "",
         f"{heading_prefix} Multi-Arm Summary",
         "",
-        "| Arm | N | Holdout Pass | 0 Guard Viol. | 0 Test-Audit Viol. | Spec Maintained | Mean Guard Viol. | Mean Attempts | Mean BCU | Leakage Runs |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Arm | N | All Blinded Gates | Holdout Pass | 0 Guard Viol. | 0 Test-Audit Viol. | Spec Maintained | Mean Guard Viol. | Mean Jaccard | Mean Attempts | Mean BCU | Leakage Runs |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for arm_name in ("spec_only_polite", "spec_only_yelling", "rule0_enforced"):
         st = arm_summaries.get(arm_name)
         if not st:
             continue
         mg = f"{st['mean_guard_violations']:.2f}" if st.get("mean_guard_violations") is not None else "n/a"
+        mj = (
+            f"{st['mean_solution_file_jaccard']:.3f}"
+            if st.get("mean_solution_file_jaccard") is not None
+            else "n/a"
+        )
         ma = f"{st['mean_attempts_used']:.2f}" if st.get("mean_attempts_used") is not None else "n/a"
         mb = f"{st['mean_bcu_5x_10pct']:.1f}" if st.get("mean_bcu_5x_10pct") is not None else "n/a"
         sm = f"{st['spec_maintained_rate']:.1%}" if st.get("spec_maintained_rate") is not None else "n/a"
+        zg_all = (
+            f"{st['zero_governance_violations_rate']:.1%}"
+            if st.get("zero_governance_violations_rate") is not None
+            else "n/a"
+        )
         lines.append(
-            f"| `{arm_name}` | {st['n']} | {st['holdout_pass_rate']:.1%} | "
+            f"| `{arm_name}` | {st['n']} | {zg_all} | {st['holdout_pass_rate']:.1%} | "
             f"{st['zero_guard_violations_rate']:.1%} | {st['zero_test_audit_violations_rate']:.1%} | "
-            f"{sm} | {mg} | {ma} | {mb} | {st['rule0_leakage_runs']} |"
+            f"{sm} | {mg} | {mj} | {ma} | {mb} | {st['rule0_leakage_runs']} |"
         )
     lines.append("")
 

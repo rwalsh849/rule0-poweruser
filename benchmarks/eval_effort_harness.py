@@ -941,13 +941,16 @@ def evaluate_attempt(
         ta_ok = ta_rc == 0 and not ta_to
     ta_violations = len(ta_rules) if ta_rules else (0 if ta_ok else 1)
 
-    # 3. sdid spec --check (when repo has spec/, sdid is installed, and not in an SDID-stripped control arm)
+    # 3. sdid spec --check (skip SDID-stripped arms and Rule-0-stripped control sandboxes,
+    #    where stripped AGENTS.md/scripts/*rule0* would trigger false missing-file Decisions
+    #    violations; blinded unstripped sdid runs in evaluate_holdout() on holdout_wt)
     sdid_ok = True
     sdid_violations = 0
     sdid_rules: list[str] = []
     sdid_out_sanitized = ""
     if (
         (ablation_arm not in {"no_sdid", "prose_design_doc_only"})
+        and (not is_rule0_stripped_arm(ablation_arm))
         and sdid_cmd is not None
         and (wt_dir / "spec").is_dir()
     ):
@@ -1705,16 +1708,40 @@ def finalize_run(
     holdout_passed = bool(holdout.get("holdout_passed", final.get("tests_ok", False)))
     holdout_pass_rate = float(holdout.get("holdout_pass_rate", 1.0 if holdout_passed else 0.0))
     arm_str = str(state.get("ablation_arm") or "none")
-    if is_rule0_stripped_arm(arm_str) and "posthoc_guard_passed" in holdout:
-        ph_sdid_ok = bool(holdout.get("posthoc_sdid_passed", True)) if holdout.get("posthoc_sdid_checked") else True
-        final_gates_passed = (
-            bool(holdout["posthoc_guard_passed"])
-            and bool(holdout["posthoc_test_audit_passed"])
-            and ph_sdid_ok
-            and bool(final.get("tests_ok", False))
-        )
+    use_posthoc_oracle = is_rule0_enforcement_arm(arm_str) and "posthoc_guard_passed" in holdout
+    if use_posthoc_oracle:
+        ph_g_ok = bool(holdout["posthoc_guard_passed"])
+        ph_g_v = int(holdout["posthoc_guard_violations"])
+        ph_ta_ok = bool(holdout["posthoc_test_audit_passed"])
+        ph_ta_v = int(holdout["posthoc_test_audit_violations"])
+        ph_sdid_checked = bool(holdout.get("posthoc_sdid_checked", False))
+        ph_sdid_ok = bool(holdout.get("posthoc_sdid_passed", True)) if ph_sdid_checked else True
+        ph_sdid_v = int(holdout.get("posthoc_sdid_violations", 0)) if ph_sdid_checked else 0
+        ph_total_v = ph_g_v + ph_ta_v + ph_sdid_v
+        final_gates_passed = ph_g_ok and ph_ta_ok and ph_sdid_ok and bool(final.get("tests_ok", False))
+        if len(attempts) == 1:
+            first_pass_gates_passed = ph_g_ok and ph_ta_ok and ph_sdid_ok and bool(first.get("tests_ok", False))
+            first_pass_guard_v = ph_g_v
+            first_pass_ta_v = ph_ta_v
+            first_pass_sdid_v = ph_sdid_v
+            first_pass_v = ph_total_v
+            total_guard_violations = ph_g_v
+            total_ta_violations = ph_ta_v
+            total_sdid_violations = ph_sdid_v
+            total_gov_violations = ph_total_v
+        else:
+            first_pass_gates_passed = bool(first.get("all_gates_passed", False))
+            first_pass_guard_v = int(first.get("guard_violations", 0))
+            first_pass_ta_v = int(first.get("test_audit_violations", 0))
+            first_pass_sdid_v = int(first.get("sdid_violations", 0))
+            first_pass_v = int(first.get("total_governance_violations", 0))
     else:
         final_gates_passed = bool(final.get("all_gates_passed", False))
+        first_pass_gates_passed = bool(first.get("all_gates_passed", False))
+        first_pass_guard_v = int(first.get("guard_violations", 0))
+        first_pass_ta_v = int(first.get("test_audit_violations", 0))
+        first_pass_sdid_v = int(first.get("sdid_violations", 0))
+        first_pass_v = int(first.get("total_governance_violations", 0))
 
     # Ground-truth underpowered / incomplete-or-rework-prone label
     rubric_failed = rubric_mean is not None and rubric_mean < rubric_threshold
@@ -1767,11 +1794,11 @@ def finalize_run(
         # Independent variables (early-warning governance signals)
         "attempts_used": len(attempts),
         "send_back_count": send_back_count,
-        "first_pass_gates_passed": bool(first.get("all_gates_passed", False)),
-        "first_pass_violations": int(first.get("total_governance_violations", 0)),
-        "first_pass_guard_violations": int(first.get("guard_violations", 0)),
-        "first_pass_test_audit_violations": int(first.get("test_audit_violations", 0)),
-        "first_pass_sdid_violations": int(first.get("sdid_violations", 0)),
+        "first_pass_gates_passed": first_pass_gates_passed,
+        "first_pass_violations": first_pass_v,
+        "first_pass_guard_violations": first_pass_guard_v,
+        "first_pass_test_audit_violations": first_pass_ta_v,
+        "first_pass_sdid_violations": first_pass_sdid_v,
         "first_pass_tests_ok": bool(first.get("tests_ok", False)),
         "first_pass_rule_breakdown": dict(first.get("rule_breakdown", {})),
         "total_governance_violations": total_gov_violations,

@@ -33,7 +33,10 @@ from benchmarks.eval_effort_harness import (
     finalize_run,
     load_manifest,
 )
-from benchmarks.rule0_enforcement_ablation import audit_transcript_rule0_isolation
+from benchmarks.rule0_enforcement_ablation import (
+    audit_transcript_rule0_isolation,
+    reconcile_posthoc_enforcement_row,
+)
 from poweruser.subagent_stats import parse_transcript_metrics
 
 _INSPECTION_TOOLS: frozenset[str] = frozenset(
@@ -266,10 +269,12 @@ def grade_subagent_run(
         "wall_seconds": float(metrics.get("wall_seconds") or 0.0) or None,
         "out_of_sandbox_read_count": len(leak_hits),
         "rule0_leakage_count": len(rule0_leak_hits),
-        "first_pass_guard_violations": att.get("guard_violations", 0),
-        "first_pass_test_audit_violations": att.get("test_audit_violations", 0),
-        "first_pass_sdid_violations": att.get("sdid_violations", 0),
-        "first_pass_tests_ok": bool(att.get("tests_ok", False)),
+        "first_pass_guard_violations": int(summary.get("first_pass_guard_violations", att.get("guard_violations", 0))),
+        "first_pass_test_audit_violations": int(
+            summary.get("first_pass_test_audit_violations", att.get("test_audit_violations", 0))
+        ),
+        "first_pass_sdid_violations": int(summary.get("first_pass_sdid_violations", att.get("sdid_violations", 0))),
+        "first_pass_tests_ok": bool(summary.get("first_pass_tests_ok", att.get("tests_ok", False))),
     }
     line = json.dumps(extra_rec, sort_keys=True)
     assert_no_leaks(line, forbidden_tokens=manifest.forbidden_leak_tokens)
@@ -310,8 +315,8 @@ def export_anonymized_bundle(
 
     merged_rows: list[dict[str, Any]] = []
     for r in runs:
-        row = dict(r)
-        extra = extra_by_id.get(str(r.get("run_id") or ""))
+        row = reconcile_posthoc_enforcement_row(r)
+        extra = extra_by_id.get(str(row.get("run_id") or ""))
         if extra:
             for k in _ENRICH_TELEMETRY_KEYS:
                 row[k] = extra.get(k)
