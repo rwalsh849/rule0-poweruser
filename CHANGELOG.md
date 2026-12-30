@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.14 (2026-12-30)
+
+Drop-in patch release preventing silent SQLite telemetry DB path divergence when `RULE0_POWERUSER_SUBAGENT_DB` (or repo config) points outside `~/.local/share/rule0-poweruser/subagent_stats.sqlite` (`#51`, PR #54).
+
+### Added & Fixed
+- **Active DB Path Resolver & Stale-Default Divergence Warning (`poweruser/config.py`, `poweruser/cli.py`, `poweruser/subagent_stats.py`, `tests/test_subagent_stats.py` — PR #54, closes #51):**
+  - Added `poweruser subagent-db-path [--json]` and `poweruser subagent-report --print-db-path` so scripts, hooks, and scheduled automations dynamically resolve the active SQLite telemetry DB path instead of hardcoding `~/.local/share/rule0-poweruser/subagent_stats.sqlite`.
+  - Added `detect_stale_default_subagent_db()` and `warn_if_stale_default_db()` to emit a `stderr` warning and attach `stale_default_db` metadata in `subagent-sync` / `subagent-report` whenever a separate stale file sits at the default path while an external DB is active (ignoring symlinks pointing to the active DB).
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.13` → `0.2.14`):** Zero breaking CLI, SQLite schema, or config changes. Update any scripts or scheduled prompts that hardcode `~/.local/share/rule0-poweruser/subagent_stats.sqlite` to use `DB="$(poweruser subagent-db-path)"`.
+- **Recommended companion trio:** `pip install -U "rule0==2.3.14" "rule0-sdid==0.14.4" "rule0-poweruser==0.2.14"`.
+
 ## 0.2.13 (2026-12-29)
 
 Drop-in patch release adding PR-authorship provenance (`author` vs. `integrator` vs. `observer`) in `session_pr_faults` (`#46`), `taxonomy_version`/`rule0_version` stamping with `fault-sync --recompute-existing` and stale-taxonomy warnings (`#47`), single-pass `build_scorecard_series()` backfill dispatch (`#48`), and opt-in crash-resilient wave checkpointing (`wave-checkpoint`) plus outer supervisor revival preflight (`revive-check`, `#49`, PR #50).
