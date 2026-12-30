@@ -33,6 +33,7 @@ from benchmarks.eval_effort_harness import (
     finalize_run,
     load_manifest,
 )
+from benchmarks.rule0_enforcement_ablation import audit_transcript_rule0_isolation
 from poweruser.subagent_stats import parse_transcript_metrics
 
 _INSPECTION_TOOLS: frozenset[str] = frozenset(
@@ -53,6 +54,7 @@ _ENRICH_TELEMETRY_KEYS: tuple[str, ...] = (
     "active_seconds",
     "wall_seconds",
     "out_of_sandbox_read_count",
+    "rule0_leakage_count",
 )
 
 
@@ -191,15 +193,25 @@ def grade_subagent_run(
     total_turns = int(metrics.get("llm_turns") or 0) or None
     elapsed_s = float(metrics.get("active_seconds") or metrics.get("wall_seconds") or 0.0) or None
 
-    att = evaluate_attempt(
-        manifest,
-        state_file,
-        attempts_jsonl,
-        tokens_used=total_tokens,
-        turns_used=total_turns,
-        elapsed_seconds=elapsed_s,
-        skip_mutation=skip_mutation,
-    )
+    existing_attempts: list[dict[str, Any]] = []
+    if state_file.is_file():
+        try:
+            existing_attempts = list(json.loads(state_file.read_text(encoding="utf-8")).get("attempts") or [])
+        except (OSError, json.JSONDecodeError):
+            existing_attempts = []
+
+    if existing_attempts:
+        att = existing_attempts[0]
+    else:
+        att = evaluate_attempt(
+            manifest,
+            state_file,
+            attempts_jsonl,
+            tokens_used=total_tokens,
+            turns_used=total_turns,
+            elapsed_seconds=elapsed_s,
+            skip_mutation=skip_mutation,
+        )
     hold = evaluate_holdout(manifest, state_file)
     summary = finalize_run(
         manifest,
@@ -208,6 +220,11 @@ def grade_subagent_run(
         total_tokens=total_tokens,
         total_turns=total_turns,
         total_elapsed_seconds=elapsed_s,
+    )
+    rule0_leak_hits = audit_transcript_rule0_isolation(
+        transcript_path,
+        arm=str(summary.get("ablation_arm") or "none"),
+        metrics=metrics,
     )
 
     extra_rec: dict[str, Any] = {
@@ -237,6 +254,7 @@ def grade_subagent_run(
         "active_seconds": elapsed_s,
         "wall_seconds": float(metrics.get("wall_seconds") or 0.0) or None,
         "out_of_sandbox_read_count": len(leak_hits),
+        "rule0_leakage_count": len(rule0_leak_hits),
         "first_pass_guard_violations": att.get("guard_violations", 0),
         "first_pass_test_audit_violations": att.get("test_audit_violations", 0),
         "first_pass_sdid_violations": att.get("sdid_violations", 0),
@@ -256,6 +274,7 @@ def grade_subagent_run(
         "exploration_turns_before_first_edit": extra_rec["exploration_turns_before_first_edit"],
         "active_seconds": elapsed_s,
         "out_of_sandbox_read_count": len(leak_hits),
+        "rule0_leakage_count": len(rule0_leak_hits),
     }
 
 
@@ -351,7 +370,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"GRADED {rid}: hold={res['holdout_passed']} gates={res['first_pass_gates_passed']} "
                 f"jacc={res['solution_file_jaccard']} rec={res['solution_file_recall']} "
                 f"bcu={res['bcu_5x_10pct']} exp={res['exploration_turns_before_first_edit']} "
-                f"wall={res['active_seconds']}s leaks={res['out_of_sandbox_read_count']}"
+                f"wall={res['active_seconds']}s leaks={res['out_of_sandbox_read_count']} "
+                f"r0_leaks={res['rule0_leakage_count']}"
             )
         return 0
 

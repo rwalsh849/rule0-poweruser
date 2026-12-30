@@ -36,6 +36,16 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
+from benchmarks.rule0_enforcement_ablation import (
+    VALID_EVAL_MODES,
+    assert_rule0_neutral_prompt,
+    build_control_send_back_feedback,
+    build_enforcement_prompt_preamble,
+    is_protected_rule0_relpath,
+    is_rule0_enforcement_arm,
+    is_rule0_stripped_arm,
+    validate_eval_mode,
+)
 from benchmarks.sdid_ablation import (
     PROSE_DESIGN_DOC_FILENAME,
     VALID_ABLATION_ARMS,
@@ -441,10 +451,21 @@ def _resolve_repo_tool_cmds(
     return rule0_cmd, sdid_cmd, py
 
 
-def _safe_run_id(task_id: str, model: str, effort: str, ablation_arm: str = "none") -> str:
+def _safe_run_id(
+    task_id: str,
+    model: str,
+    effort: str,
+    ablation_arm: str = "none",
+    eval_mode: str = "single_shot",
+) -> str:
     suffix = f"__{ablation_arm}" if ablation_arm and ablation_arm != "none" else ""
-    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", f"{task_id}__{model}__{effort}{suffix}").strip("_")
-    return slug[:96]
+    mode_suffix = f"__{eval_mode}" if eval_mode and eval_mode != "single_shot" else ""
+    tail = re.sub(r"[^a-zA-Z0-9._-]+", "_", f"{suffix}{mode_suffix}").strip("_")
+    base = re.sub(r"[^a-zA-Z0-9._-]+", "_", f"{task_id}__{model}__{effort}").strip("_")
+    if not tail:
+        return base[:96]
+    max_base = max(8, 96 - len(tail) - 2)
+    return f"{base[:max_base]}__{tail}"
 
 
 def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
@@ -485,6 +506,7 @@ def prepare_worktree(
     force: bool = False,
     ablation_arm: str = "none",
     context_targets: Sequence[str] = (),
+    eval_mode: str = "single_shot",
 ) -> dict[str, Any]:
     """Create an isolated git worktree or orphan-archive ablation sandbox at base_commit."""
     effort_norm = effort.strip().lower()
@@ -492,6 +514,7 @@ def prepare_worktree(
         raise HarnessError(f"Invalid effort {effort!r}; expected one of {sorted(VALID_EFFORTS)}")
     try:
         arm_norm = validate_ablation_arm(ablation_arm)
+        mode_norm = validate_eval_mode(eval_mode)
     except AblationIsolationError as exc:
         raise HarnessError(str(exc)) from exc
     task = manifest.get_task(task_id)
@@ -502,7 +525,7 @@ def prepare_worktree(
     # Verify exact base commit exists
     resolved_base = _git(repo_dir, "rev-parse", "--verify", f"{task.base_commit}^{{commit}}").strip()
 
-    rid = run_id or _safe_run_id(task_id, model, effort_norm, arm_norm)
+    rid = run_id or _safe_run_id(task_id, model, effort_norm, arm_norm, mode_norm)
     wt_root = worktree_root.resolve()
     wt_dir = wt_root / rid / "worktree"
     meta_dir = wt_root / rid / "meta"
@@ -511,6 +534,8 @@ def prepare_worktree(
     if use_orphan:
         try:
             assert_neutral_prompt(task.issue_title, task.issue_body)
+            if is_rule0_enforcement_arm(arm_norm):
+                assert_rule0_neutral_prompt(task.issue_title, task.issue_body)
         except AblationIsolationError as exc:
             raise HarnessError(str(exc)) from exc
 
@@ -533,6 +558,7 @@ def prepare_worktree(
                 wt_dir,
                 strip_sdid=is_sdid_stripped_arm(arm_norm),
                 prose_design_doc_only=(arm_norm == "prose_design_doc_only"),
+                strip_rule0=is_rule0_stripped_arm(arm_norm),
             )
         except AblationIsolationError as exc:
             raise HarnessError(str(exc)) from exc
@@ -549,8 +575,10 @@ def prepare_worktree(
     if src_venv.is_dir() and not wt_venv.exists() and not wt_venv.is_symlink():
         wt_venv.symlink_to(src_venv)
 
-    # Write clean zero-future-hint prompt file (strictly SDID-neutral for stripped arms)
-    if arm_norm == "no_sdid":
+    # Write clean zero-future-hint prompt file (strictly isolated per arm)
+    if is_rule0_enforcement_arm(arm_norm):
+        standards_line = build_enforcement_prompt_preamble(arm_norm)
+    elif arm_norm == "no_sdid":
         standards_line = (
             "Follow repository coding and testing standards (`AGENTS.md` and `.agents/rule0.json` if present).\n"
         )
@@ -575,11 +603,16 @@ def prepare_worktree(
         if active_ctx:
             active_ctx_block = f"\n---\n\n## Pre-Surfaced Architecture & Spec Context\n\n{active_ctx}\n"
 
+    finish_line = (
+        "Do NOT commit or push; leave your changes in the working tree for evaluation.\n\n"
+        if is_rule0_stripped_arm(arm_norm)
+        else "Do NOT commit or push; leave your changes in the working tree so mechanical gates can evaluate them.\n\n"
+    )
     prompt_text = (
         f"# Historical Task Prompt ({task.task_id})\n\n"
         f"Implement the following task in the repository at the current checked-out commit.\n"
         f"{standards_line}"
-        f"Do NOT commit or push; leave your changes in the working tree so mechanical gates can evaluate them.\n\n"
+        f"{finish_line}"
         f"---\n\n"
         f"## Issue Title\n{task.issue_title}\n\n"
         f"## Issue Description\n{task.issue_body.strip()}\n"
@@ -600,6 +633,7 @@ def prepare_worktree(
         "sandbox_base_commit": sandbox_base_commit,
         "sandbox_mode": sandbox_mode,
         "ablation_arm": arm_norm,
+        "eval_mode": mode_norm,
         "sdid_strip_report": strip_report,
         "model": model,
         "effort": effort_norm,
@@ -624,6 +658,7 @@ def prepare_worktree(
         "sandbox_base_commit": sandbox_base_commit,
         "sandbox_mode": sandbox_mode,
         "ablation_arm": arm_norm,
+        "eval_mode": mode_norm,
         "model": model,
         "effort": effort_norm,
     }
@@ -1117,6 +1152,48 @@ def evaluate_attempt(
     _atomic_write_json(state_file, state)
 
     # Build sanitized send-back feedback for next retry turn
+    eval_mode = str(state.get("eval_mode") or "single_shot")
+    if eval_mode == "single_shot" and is_rule0_enforcement_arm(ablation_arm):
+        return {
+            "attempt_record": attempt_record,
+            "all_gates_passed": all_gates_passed,
+            "budget_remaining": 0,
+            "should_retry": False,
+            "send_back_feedback": "",
+        }
+
+    if is_rule0_stripped_arm(ablation_arm):
+        clean_t_ctrl = (
+            sanitize_text_for_public(
+                tests_combined[-1400:],
+                worktree_path=wt_dir,
+                repo_path=repo_dir,
+                repo_alias=task.repo_alias,
+                forbidden_tokens=manifest.forbidden_leak_tokens,
+            )
+            if not tests_ok
+            else ""
+        )
+        ctrl_should_retry = (not tests_ok) and (attempt_num < budget_max)
+        ctrl_feedback = (
+            build_control_send_back_feedback(
+                ablation_arm,
+                attempt_num=attempt_num,
+                max_attempts=budget_max,
+                tests_ok=tests_ok,
+                test_failure_excerpt=clean_t_ctrl,
+            )
+            if ctrl_should_retry
+            else ""
+        )
+        return {
+            "attempt_record": attempt_record,
+            "all_gates_passed": all_gates_passed,
+            "budget_remaining": max(0, budget_max - attempt_num),
+            "should_retry": ctrl_should_retry,
+            "send_back_feedback": ctrl_feedback,
+        }
+
     feedback_lines: list[str] = []
     if not all_gates_passed:
         feedback_lines.append(f"Attempt {attempt_num}/{budget_max} FAILED mechanical gates:")
@@ -1316,7 +1393,7 @@ def evaluate_holdout(
     sandbox_base_commit = state.get("sandbox_base_commit") or base_commit
     ablation_arm = str(state.get("ablation_arm") or "default")
 
-    _, sdid_cmd_ext, py_exe = _resolve_repo_tool_cmds(task, manifest, wt_dir)
+    rule0_cmd_ext, sdid_cmd_ext, py_exe = _resolve_repo_tool_cmds(task, manifest, wt_dir)
     diff_stats = _collect_diff_stats(wt_dir, sandbox_base_commit)
     candidate_files = set(diff_stats["_changed_files_internal"])
 
@@ -1338,8 +1415,9 @@ def evaluate_holdout(
     rework_file_overlap = round(len(candidate_files & rework_files) / len(rework_files), 4) if rework_files else 0.0
 
     # If no holdout files/cmd configured, fall back to verifying candidate's own test command passed
+    # (except for Rule 0 enforcement arms, which still require unstripped holdout_wt for blinded posthoc_audit)
     holdout_cmd = task.holdout_test_cmd or task.test_cmd
-    if not task.holdout_files and not task.holdout_test_cmd:
+    if not task.holdout_files and not task.holdout_test_cmd and not is_rule0_enforcement_arm(ablation_arm):
         last_ok = bool(state.get("attempts") and state["attempts"][-1].get("tests_ok", False))
         result = {
             "holdout_executed": False,
@@ -1376,9 +1454,107 @@ def evaluate_holdout(
                 ablation_arm=ablation_arm,
             )
         for rel, content_bytes in untracked_files.items():
+            if is_rule0_stripped_arm(ablation_arm) and is_protected_rule0_relpath(rel):
+                continue
             dest = holdout_wt / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(content_bytes)
+
+        # Blinded post-hoc mechanical audit on unstripped holdout_wt (BEFORE overlaying future holdout tests)
+        posthoc_audit: dict[str, Any] = {}
+        if is_rule0_enforcement_arm(ablation_arm):
+            ph_diff_stats = _collect_diff_stats(holdout_wt, base_commit)
+            ph_changed_set = set(ph_diff_stats["_changed_files_internal"])
+
+            g_rc, g_out, g_err, _, g_to = _run_cmd(
+                [
+                    *rule0_cmd_ext,
+                    "guard",
+                    "--repo-root",
+                    str(holdout_wt),
+                    "--check-diff",
+                    "--base-ref",
+                    base_commit,
+                    "--no-cache",
+                ],
+                cwd=holdout_wt,
+                timeout=task.timeout_seconds,
+            )
+            g_comb = f"{g_out}\n{g_err}".strip()
+            g_rules = _extract_rule_codes(g_comb) if g_rc != 0 else []
+            ph_guard_ok = g_rc == 0 and not g_to
+            ph_guard_v = len(g_rules) if g_rules else (0 if ph_guard_ok else 1)
+
+            ta_rc, ta_out, ta_err, _, ta_to = _run_cmd(
+                [
+                    *rule0_cmd_ext,
+                    "test-audit",
+                    "--repo-root",
+                    str(holdout_wt),
+                    "--check-static",
+                    "--check-diff",
+                    "--base-ref",
+                    base_commit,
+                    "--json",
+                ],
+                cwd=holdout_wt,
+                timeout=task.timeout_seconds,
+            )
+            ta_json = _parse_json_output(ta_out)
+            ph_ta_rules: list[str] = []
+            if ta_json is not None:
+                for v in ta_json.get("diff_violations", []):
+                    ph_ta_rules.extend(_extract_rule_codes(str(v)) or ["TestDiffViolation"])
+                for bucket_key in ("static_violations", "quality_violations"):
+                    for v in ta_json.get(bucket_key, []):
+                        v_str = str(v)
+                        if any(rel in v_str for rel in ph_changed_set):
+                            ph_ta_rules.extend(_extract_rule_codes(v_str) or ["TestStaticViolation"])
+                ph_ta_ok = (len(ph_ta_rules) == 0) and not ta_to
+            else:
+                ph_ta_rules = _extract_rule_codes(f"{ta_out}\n{ta_err}") if ta_rc != 0 else []
+                ph_ta_ok = ta_rc == 0 and not ta_to
+            ph_ta_v = len(ph_ta_rules) if ph_ta_rules else (0 if ph_ta_ok else 1)
+
+            ph_sdid_checked = False
+            ph_sdid_ok = True
+            ph_sdid_v = 0
+            if sdid_cmd_ext is not None and (holdout_wt / "spec").is_dir():
+                ph_sdid_checked = True
+                s_cmd = [
+                    *sdid_cmd_ext,
+                    "spec",
+                    "--repo-root",
+                    str(holdout_wt),
+                    "--check",
+                    "--check-index-fresh",
+                    "--check-accepted-amendments",
+                    "--fail-on-unacked-accepted-amendment",
+                    "--base-ref",
+                    base_commit,
+                    "--no-cache",
+                ]
+                s_rc, s_out, s_err, _, s_to = _run_cmd(s_cmd, cwd=holdout_wt, timeout=task.timeout_seconds)
+                if s_rc == 2 and "unrecognized arguments" in (s_out + s_err):
+                    s_rc, s_out, s_err, _, s_to = _run_cmd(
+                        [*sdid_cmd_ext, "spec", "--repo-root", str(holdout_wt), "--check", "--no-cache"],
+                        cwd=holdout_wt,
+                        timeout=task.timeout_seconds,
+                    )
+                ph_sdid_ok = s_rc == 0 and not s_to
+                if not ph_sdid_ok:
+                    s_rules = _extract_rule_codes(f"{s_out}\n{s_err}")
+                    ph_sdid_v = len(s_rules) if s_rules else 1
+
+            posthoc_audit = {
+                "posthoc_guard_passed": ph_guard_ok,
+                "posthoc_guard_violations": ph_guard_v,
+                "posthoc_test_audit_passed": ph_ta_ok,
+                "posthoc_test_audit_violations": ph_ta_v,
+                "posthoc_sdid_checked": ph_sdid_checked,
+                "posthoc_sdid_passed": ph_sdid_ok,
+                "posthoc_sdid_violations": ph_sdid_v,
+            }
 
         # Overlay independent holdout / post-rework test files from future commits
         overlay_count = 0
@@ -1457,6 +1633,7 @@ def evaluate_holdout(
             "solution_file_jaccard": solution_file_jaccard,
             "solution_file_recall": solution_file_recall,
             "rework_file_overlap": rework_file_overlap,
+            **posthoc_audit,
         }
         state["holdout"] = result
         _atomic_write_json(state_file, state)
@@ -1522,7 +1699,17 @@ def finalize_run(
 
     holdout_passed = bool(holdout.get("holdout_passed", final.get("tests_ok", False)))
     holdout_pass_rate = float(holdout.get("holdout_pass_rate", 1.0 if holdout_passed else 0.0))
-    final_gates_passed = bool(final.get("all_gates_passed", False))
+    arm_str = str(state.get("ablation_arm") or "none")
+    if is_rule0_stripped_arm(arm_str) and "posthoc_guard_passed" in holdout:
+        ph_sdid_ok = bool(holdout.get("posthoc_sdid_passed", True)) if holdout.get("posthoc_sdid_checked") else True
+        final_gates_passed = (
+            bool(holdout["posthoc_guard_passed"])
+            and bool(holdout["posthoc_test_audit_passed"])
+            and ph_sdid_ok
+            and bool(final.get("tests_ok", False))
+        )
+    else:
+        final_gates_passed = bool(final.get("all_gates_passed", False))
 
     # Ground-truth underpowered / incomplete-or-rework-prone label
     rubric_failed = rubric_mean is not None and rubric_mean < rubric_threshold
@@ -1566,6 +1753,7 @@ def finalize_run(
         "model": state["model"],
         "effort": state["effort"],
         "ablation_arm": state.get("ablation_arm", "none"),
+        "eval_mode": state.get("eval_mode", "single_shot"),
         "sandbox_mode": state.get("sandbox_mode", "worktree"),
         "task_type": state["task_type"],
         "complexity_tier": state["complexity_tier"],
@@ -1608,6 +1796,19 @@ def finalize_run(
         "arch_invariants_checked": bool(holdout.get("arch_invariants_checked", False)),
         "arch_invariants_passed": bool(holdout.get("arch_invariants_passed", True)),
         "arch_invariant_violations": list(holdout.get("arch_invariant_violations", [])),
+        **(
+            {
+                "posthoc_guard_passed": bool(holdout["posthoc_guard_passed"]),
+                "posthoc_guard_violations": int(holdout["posthoc_guard_violations"]),
+                "posthoc_test_audit_passed": bool(holdout["posthoc_test_audit_passed"]),
+                "posthoc_test_audit_violations": int(holdout["posthoc_test_audit_violations"]),
+                "posthoc_sdid_checked": bool(holdout.get("posthoc_sdid_checked", False)),
+                "posthoc_sdid_passed": bool(holdout["posthoc_sdid_passed"]),
+                "posthoc_sdid_violations": int(holdout["posthoc_sdid_violations"]),
+            }
+            if "posthoc_guard_violations" in holdout
+            else {}
+        ),
         "solution_file_jaccard": float(holdout.get("solution_file_jaccard", 0.0)),
         "solution_file_recall": float(holdout.get("solution_file_recall", 0.0)),
         "rework_file_overlap": float(holdout.get("rework_file_overlap", 0.0)),
@@ -1637,6 +1838,7 @@ def run_automated_matrix(
     keep_worktrees: bool = False,
     agent_timeout_seconds: int = 600,
     ablation_arms: Sequence[str] = ("none",),
+    eval_mode: str = "single_shot",
 ) -> list[dict[str, Any]]:
     """Automated end-to-end matrix runner using a pluggable external agent CLI template."""
     selected_tasks = [t for t in manifest.tasks if not task_ids or t.task_id in task_ids]
@@ -1646,7 +1848,8 @@ def run_automated_matrix(
     output_dir.mkdir(parents=True, exist_ok=True)
     attempts_jsonl = output_dir / "attempts.jsonl"
     runs_jsonl = output_dir / "runs.jsonl"
-    budget = max_attempts if max_attempts is not None else manifest.default_max_attempts
+    mode_norm = validate_eval_mode(eval_mode)
+    base_budget = max_attempts if max_attempts is not None else manifest.default_max_attempts
     arms = [validate_ablation_arm(a) for a in (ablation_arms or ("none",))]
 
     results: list[dict[str, Any]] = []
@@ -1654,6 +1857,7 @@ def run_automated_matrix(
         for model in models:
             for effort in efforts:
                 for arm in arms:
+                    arm_budget = 1 if (mode_norm == "single_shot" and is_rule0_enforcement_arm(arm)) else base_budget
                     prep = prepare_worktree(
                         manifest,
                         task.task_id,
@@ -1662,6 +1866,7 @@ def run_automated_matrix(
                         worktree_root,
                         force=True,
                         ablation_arm=arm,
+                        eval_mode=mode_norm,
                     )
                     wt_dir = Path(prep["worktree_path"])
                     state_file = Path(prep["state_file"])
@@ -1671,7 +1876,7 @@ def run_automated_matrix(
                     repo_dir = Path(task.repo_path).resolve()
 
                     try:
-                        for attempt_idx in range(1, budget + 1):
+                        for attempt_idx in range(1, arm_budget + 1):
                             formatted = agent_cmd_template.format(
                                 worktree=str(wt_dir),
                                 prompt_file=str(prompt_file),
@@ -1689,9 +1894,9 @@ def run_automated_matrix(
                                 state_file,
                                 attempts_jsonl,
                                 elapsed_seconds=elapsed_s,
-                                max_attempts=budget,
+                                max_attempts=arm_budget,
                             )
-                            if ev["all_gates_passed"] or not ev["should_retry"]:
+                            if not ev["should_retry"]:
                                 break
                             feedback_file.write_text(ev["send_back_feedback"], encoding="utf-8")
 
@@ -1723,6 +1928,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--run-id", default=None)
     p_prep.add_argument("--force", action="store_true")
     p_prep.add_argument("--ablation-arm", default="none", choices=sorted(VALID_ABLATION_ARMS))
+    p_prep.add_argument("--eval-mode", default="single_shot", choices=sorted(VALID_EVAL_MODES))
     p_prep.add_argument(
         "--context-targets",
         default="",
@@ -1773,6 +1979,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="none",
         help="Comma-separated SDID ablation arms (e.g. 'no_sdid,with_sdid_active'; default: 'none')",
     )
+    p_run.add_argument("--eval-mode", default="single_shot", choices=sorted(VALID_EVAL_MODES))
 
     return p
 
@@ -1796,6 +2003,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 run_id=args.run_id,
                 force=args.force,
                 ablation_arm=args.ablation_arm,
+                eval_mode=args.eval_mode,
                 context_targets=ctx_targets,
             )
             print(json.dumps(res, indent=2))
@@ -1862,6 +2070,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 keep_worktrees=args.keep_worktrees,
                 agent_timeout_seconds=args.agent_timeout_seconds,
                 ablation_arms=arms,
+                eval_mode=args.eval_mode,
             )
             print(json.dumps({"ok": True, "runs_completed": len(res)}, indent=2))
             return 0

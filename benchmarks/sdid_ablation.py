@@ -31,7 +31,16 @@ from pathlib import Path
 from typing import Any
 
 VALID_ABLATION_ARMS: frozenset[str] = frozenset(
-    {"none", "no_sdid", "prose_design_doc_only", "with_sdid_passive", "with_sdid_active"}
+    {
+        "none",
+        "no_sdid",
+        "prose_design_doc_only",
+        "with_sdid_passive",
+        "with_sdid_active",
+        "spec_only_polite",
+        "spec_only_yelling",
+        "rule0_enforced",
+    }
 )
 
 PROSE_DESIGN_DOC_FILENAME: str = "DESIGN.md"
@@ -481,8 +490,13 @@ def export_orphan_repo(
     *,
     strip_sdid: bool = False,
     prose_design_doc_only: bool = False,
+    strip_rule0: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Export base_commit via `git archive` into dest_dir, optionally strip SDID or build DESIGN.md, then git init."""
+    """Export base_commit via `git archive` into dest_dir, apply arm stripping, then git init."""
+    if strip_rule0 and (strip_sdid or prose_design_doc_only):
+        raise AblationIsolationError(
+            "strip_rule0 cannot be combined with strip_sdid or prose_design_doc_only"
+        )
     assert_sandbox_outside_repo(dest_dir, repo_dir)
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
@@ -500,6 +514,7 @@ def export_orphan_repo(
         raise AblationIsolationError(f"git archive {base_commit} failed in {repo_dir}: {err}")
 
     _safe_extract_tar_bytes(proc.stdout, dest_dir)
+    had_spec = (dest_dir / "spec").is_dir()
 
     strip_report: dict[str, Any] = {"removed_paths": [], "rule0_config_stripped": False, "doc_lines_stripped": 0}
     design_doc_report: dict[str, Any] | None = None
@@ -509,6 +524,14 @@ def export_orphan_repo(
 
     if strip_sdid:
         strip_report = strip_sdid_from_sandbox(dest_dir)
+    elif strip_rule0:
+        from benchmarks.rule0_enforcement_ablation import (
+            strip_git_hooks_in_sandbox,
+            strip_rule0_from_sandbox,
+            verify_no_rule0_leakage,
+        )
+
+        strip_report = strip_rule0_from_sandbox(dest_dir)
 
     if prose_design_doc_only:
         strip_report["prose_design_doc"] = design_doc_report
@@ -523,6 +546,8 @@ def export_orphan_repo(
                 )
 
     _run_git_checked(dest_dir, "init", "-q")
+    if strip_rule0:
+        strip_git_hooks_in_sandbox(dest_dir, removed_paths=strip_report.get("removed_paths"))
     _run_git_checked(dest_dir, "config", "user.name", "Rule0 Ablation")
     _run_git_checked(dest_dir, "config", "user.email", "ablation@example.invalid")
     _run_git_checked(dest_dir, "add", "-A")
@@ -540,6 +565,12 @@ def export_orphan_repo(
         if leaks:
             raise AblationIsolationError(
                 "Fail-closed SDID anti-leakage check failed after stripping:\n  - " + "\n  - ".join(leaks)
+            )
+    elif strip_rule0:
+        leaks = verify_no_rule0_leakage(dest_dir, require_spec=had_spec)
+        if leaks:
+            raise AblationIsolationError(
+                "Fail-closed Rule 0 anti-leakage check failed after stripping:\n  - " + "\n  - ".join(leaks)
             )
 
     return orphan_sha, strip_report
