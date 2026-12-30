@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -490,6 +492,11 @@ def load_config(
     )
 
 
+def default_subagent_db_path() -> Path:
+    """Return the default user-data-dir path for the subagent telemetry SQLite DB."""
+    return (Path.home() / ".local" / "share" / "rule0-poweruser" / "subagent_stats.sqlite").resolve()
+
+
 def resolve_subagent_db_path(
     *,
     db_path: Path | None = None,
@@ -515,7 +522,75 @@ def resolve_subagent_db_path(
                 return Path(cfg.subagent_stats.db_path).expanduser().resolve()
         except ConfigError:
             pass
-    return (Path.home() / ".local" / "share" / "rule0-poweruser" / "subagent_stats.sqlite").resolve()
+    return default_subagent_db_path()
+
+
+def detect_stale_default_subagent_db(
+    active_db_path: Path,
+    *,
+    default_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Detect a separate stale DB sitting at the default path when active_db_path points elsewhere.
+
+    Returns ``None`` when ``active_db_path`` resolves to the default path (including via symlink)
+    or when no file exists at the default path.
+    """
+    active_resolved = Path(active_db_path).expanduser().resolve()
+    def_raw = default_subagent_db_path() if default_path is None else Path(default_path).expanduser()
+    if not def_raw.exists():
+        return None
+    def_resolved = def_raw.resolve()
+    if def_resolved == active_resolved:
+        return None
+    try:
+        st = def_resolved.stat()
+    except OSError:
+        return None
+    return {
+        "default_db_path": str(def_resolved),
+        "active_db_path": str(active_resolved),
+        "size_bytes": int(st.st_size),
+        "mtime_utc": datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat(),
+        "warning": (
+            f"Stale default subagent DB exists at {def_resolved} while active DB is {active_resolved}. "
+            "Use `poweruser subagent-db-path` in scripts/automations or remove/symlink the stale file."
+        ),
+    }
+
+
+def subagent_db_path_info(
+    *,
+    db_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Return resolved active DB path metadata and optional stale-default divergence info."""
+    resolved = resolve_subagent_db_path(db_path=db_path, repo_root=repo_root)
+    def_path = default_subagent_db_path()
+    stale = detect_stale_default_subagent_db(resolved) if db_path is None else None
+    return {
+        "db_path": str(resolved),
+        "default_db_path": str(def_path),
+        "is_default": resolved == def_path,
+        "exists": resolved.is_file(),
+        "stale_default_db": stale,
+    }
+
+
+def warn_if_stale_default_db(
+    db_path: Path,
+    *,
+    explicit_db_path: bool = False,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Emit a stderr warning and attach `stale_default_db` when a stale default DB diverges."""
+    if explicit_db_path:
+        return None
+    stale = detect_stale_default_subagent_db(db_path)
+    if stale is not None:
+        if payload is not None:
+            payload["stale_default_db"] = stale
+        print(f"WARNING: {stale['warning']}", file=sys.stderr)
+    return stale
 
 
 def resolve_brain_dir(
