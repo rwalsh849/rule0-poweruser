@@ -813,6 +813,75 @@ class TestRule0EnforcementAblation(unittest.TestCase):
         self.assertIn("All Blinded Gates", md)
         self.assertIn("Mean Jaccard", md)
 
+    def test_evaluate_holdout_symlinks_repo_venv_for_posthoc_gates(self) -> None:
+        """holdout_worktree must symlink source repo .venv before blinded post-hoc guard/sdid checks (#59)."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            repo_dir = tmp_path / "source_repo"
+            base_sha, sol_sha = _init_sample_repo(repo_dir)
+            # Create a sentinel .venv in source_repo that post-hoc guard/sdid stubs assert is present
+            venv_bin = repo_dir / ".venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            sentinel = venv_bin / "sentinel_dep"
+            sentinel.write_text("ok\n", encoding="utf-8")
+
+            stub_dir = tmp_path / "stubs"
+            stub_dir.mkdir()
+            venv_checking_cli = stub_dir / "venv_check_cli.py"
+            venv_checking_cli.write_text(
+                "import pathlib, sys\n"
+                "repo_root = pathlib.Path(sys.argv[sys.argv.index('--repo-root') + 1])\n"
+                "if not (repo_root / '.venv' / 'bin' / 'sentinel_dep').is_file():\n"
+                "    print('[SpecBoundaryNumericBounds] missing .venv')\n"
+                "    sys.exit(1)\n"
+                "if 'test-audit' in sys.argv:\n"
+                "    print('{}')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            manifest = BenchmarkManifest(
+                schema_version="1.0",
+                forbidden_leak_tokens=(),
+                default_rule0_cmd=(sys.executable, str(venv_checking_cli)),
+                default_sdid_cmd=(sys.executable, str(venv_checking_cli)),
+                tasks=(
+                    TaskSpec(
+                        task_id="enf_venv_59",
+                        repo_alias="repo_1",
+                        repo_path=str(repo_dir),
+                        base_commit=base_sha,
+                        solution_commit=sol_sha,
+                        task_type="pure_code",
+                        complexity_tier="M",
+                        had_historical_rework=False,
+                        rework_kind="none",
+                        issue_title="Raise ValueError when divisor is zero",
+                        issue_body="Update divide() to raise ValueError on zero divisor.",
+                        test_cmd=(sys.executable, "-m", "unittest", "tests/test_calc.py"),
+                        holdout_files=(HoldoutFileSpec(path="tests/test_calc.py", ref=sol_sha),),
+                        holdout_test_cmd=(sys.executable, "-m", "unittest", "tests/test_calc.py"),
+                        check_mutation=False,
+                        timeout_seconds=60,
+                    ),
+                ),
+            )
+            wt_root = tmp_path / "sandboxes"
+            attempts_jsonl = tmp_path / "attempts.jsonl"
+            prep = prepare_worktree(
+                manifest, "enf_venv_59", "model-a", "high", wt_root,
+                ablation_arm="rule0_enforced", eval_mode="single_shot",
+            )
+            state_file = Path(prep["state_file"])
+            evaluate_attempt(manifest, state_file, attempts_jsonl, skip_mutation=True)
+            hold = evaluate_holdout(manifest, state_file)
+            self.assertTrue(hold["posthoc_guard_passed"])
+            self.assertEqual(hold["posthoc_guard_violations"], 0)
+            self.assertTrue(hold["posthoc_sdid_passed"])
+            self.assertEqual(hold["posthoc_sdid_violations"], 0)
+            # holdout_worktree cleaned up and source repo .venv remains intact
+            self.assertFalse((state_file.parent / "holdout_worktree").exists())
+            self.assertTrue(sentinel.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
