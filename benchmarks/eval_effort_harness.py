@@ -1450,6 +1450,14 @@ def evaluate_holdout(
 
     _git(repo_dir, "worktree", "add", "--detach", str(holdout_wt), base_commit)
     try:
+        # Forward source repo's local .venv into holdout_wt (matching prepare_worktree) so
+        # repo-configured post-hoc checks (e.g. runtime_schema_command) and holdout suites
+        # execute against the repository's installed dependencies.
+        src_venv = repo_dir / ".venv"
+        holdout_venv = holdout_wt / ".venv"
+        if src_venv.is_dir() and not holdout_venv.exists() and not holdout_venv.is_symlink():
+            holdout_venv.symlink_to(src_venv)
+
         # Apply candidate patch & untracked files
         if patch_text.strip():
             patch_path = state_file.parent / "candidate.patch"
