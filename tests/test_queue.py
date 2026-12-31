@@ -2692,7 +2692,7 @@ class PublicRepoIssueAuthorTrustTests(unittest.TestCase):
         }
 
         def _make_requester(visibility: str):
-            def _req(method: str, url: str, payload: Any, token: str) -> Any:
+            def _req(method: str, url: str, payload: object, token: str) -> object:
                 if method == "GET" and url.endswith("/repos/owner/pub-repo"):
                     return {"visibility": visibility, "private": visibility != "public"}
                 if method == "GET" and "/issues?" in url:
