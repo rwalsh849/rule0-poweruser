@@ -22,6 +22,7 @@ _SUBCOMMANDS: tuple[tuple[str, str], ...] = (
     ("subagent-sync", "Idempotently ingest Antigravity subagent transcripts into SQLite"),
     ("subagent-db-path", "Print the resolved active subagent telemetry SQLite DB path and check for stale defaults"),
     ("fault-sync", "Opt-in sync/backfill of S0–S5 repo fault-catch snapshots and session-PR joins into SQLite"),
+    ("graduation-audit", "Incremental SQLite S3 finding cluster audit for S3->S1 CLI graduation"),
     ("subagent-report", "Recompute Pareto, cache-TTL, and pricing-profile reports from SQLite"),
     ("subagent-hook", "Optional non-blocking Antigravity Stop hook for continuous telemetry logging"),
     ("route", "Calculate recommended subagent model & effort tier from empirical rules + SQLite"),
@@ -99,6 +100,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from poweruser import subagent_stats
 
         return int(subagent_stats.main(["fault-sync", *rest]))
+    if cmd == "graduation-audit":
+        from poweruser import graduation_audit
+
+        return int(graduation_audit.main(rest))
     if cmd == "subagent-report":
         from poweruser import subagent_stats
 
