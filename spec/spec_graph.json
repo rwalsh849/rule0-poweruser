@@ -384,6 +384,7 @@
         "poweruser/quota_audit.py",
         "poweruser/subagent_stats.py",
         "poweruser/subagent_hook.py",
+        "poweruser/graduation_audit.py",
         "poweruser/_subagent_metadata.py",
         "poweruser/_subagent_timing.py",
         "poweruser/_subagent_faults.py"
