@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.15 (2026-12-30)
+
+Drop-in patch release adding the 3-arm Rule 0 enforcement causal ablation harness (`spec_only_polite` vs `spec_only_yelling` vs `rule0_enforced`, `#52`, PR #53), filtered `.venv` & script stripping + `PLANNER_RESPONSE` transcript auditing (PR #55), unstripped post-hoc oracle reconciliation (PR #56), and `holdout_worktree` `.venv` symlinking before blinded post-hoc gates (`#59`, PR #60).
+
+### Added & Fixed
+- **3-Arm Rule 0 Enforcement Causal Ablation Harness (`benchmarks/rule0_enforcement_ablation.py`, `benchmarks/eval_effort_harness.py`, `benchmarks/grade_subagent_ablation.py`, `benchmarks/eval_effort_analyze.py`, `tests/test_rule0_enforcement_ablation.py` — `#52`, `#59`, PR #53, PR #55, PR #56, PR #60):**
+  - Added symmetric `spec_only_polite`, `spec_only_yelling`, and `rule0_enforced` sandbox preparation across both `single_shot` and `send_back_loop` modes with filtered `.venv` linking, zero-leakage control feedback, and `PLANNER_RESPONSE` transcript leakage auditing.
+  - Reconciled single-attempt enforcement gate fields against the blinded unstripped post-hoc oracle and symlinked source repo `.venv` into `holdout_worktree` before post-hoc `guard`/`sdid` checks so `runtime_schema_command` executes cleanly against repo dependencies.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.14` → `0.2.15`):** Zero breaking CLI, SQLite schema, or config changes.
+- **Recommended companion trio:** `pip install -U "rule0==2.5.0" "rule0-sdid==0.16.0" "rule0-poweruser==0.2.15"`.
+
 ## 0.2.14 (2026-12-30)
 
 Drop-in patch release preventing silent SQLite telemetry DB path divergence when `RULE0_POWERUSER_SUBAGENT_DB` (or repo config) points outside `~/.local/share/rule0-poweruser/subagent_stats.sqlite` (`#51`, PR #54).
