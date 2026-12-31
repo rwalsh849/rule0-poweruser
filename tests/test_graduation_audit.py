@@ -153,6 +153,34 @@ class TestGraduationAudit(unittest.TestCase):
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["totals"]["sessions_with_findings"], 2)
 
+    def test_extract_audit_send_back_count_from_incoming_nogo_messages(self) -> None:
+        from poweruser._subagent_faults import extract_transcript_fault_signals
+
+        events = [
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-31T06:16:00Z sender=parent-id content=Implement #1286",
+            },
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-31T06:37:00Z sender=auditor-1 content=### Verdict: `NO-GO (1 P0 / 2 P1)`",
+            },
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-31T06:49:00Z sender=auditor-2 content=Verdict: NO-GO (0 P0 / 1 P1)\n- FIX_NOW: missing guard",
+            },
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-31T07:12:00Z sender=auditor-3 content=**Verdict:** `GO (0 P0 / 0 P1 / 0 P2)`",
+            },
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-31T07:13:00Z sender=self/task-5 content=Task finished NO-GO ignored",
+            },
+        ]
+        sigs = extract_transcript_fault_signals(events)
+        self.assertEqual(sigs["audit_send_back_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

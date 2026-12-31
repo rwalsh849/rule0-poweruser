@@ -36,6 +36,7 @@ FAULT_SESSION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("s1_gate_cmd_failures", "INTEGER NOT NULL DEFAULT 0"),
     ("s3_cold_audit_catches", "INTEGER NOT NULL DEFAULT 0"),
     ("s3_train_catches", "INTEGER NOT NULL DEFAULT 0"),
+    ("audit_send_back_count", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 FAULT_COLUMN_NAMES: tuple[str, ...] = tuple(name for name, _ddl in FAULT_SESSION_COLUMNS)
@@ -45,6 +46,7 @@ FAULT_COLUMN_DEFAULTS: dict[str, Any] = {
     "s1_gate_cmd_failures": 0,
     "s3_cold_audit_catches": 0,
     "s3_train_catches": 0,
+    "audit_send_back_count": 0,
 }
 
 FAULT_TABLES_SQL = """
@@ -117,6 +119,14 @@ _GH_PR_CREATE_CMD_RE = re.compile(r"\bgh\s+(?:-[A-Za-z]\s+\S+\s+)*pr\s+create\b"
 _GH_PR_CREATING_OUT_RE = re.compile(r"Creating pull request for\b")
 _CMD_FAIL_PREFIX_RE = re.compile(
     r"^(?:(?:Created At|Completed At):[^\n]*\n)*Command exited with code ([1-9]\d*)\."
+)
+_AUDIT_SEND_BACK_RE = re.compile(
+    r"(?:Verdict\*{0,2}:?\s*[`*]{0,2}NO-GO\b|\bNO-GO\s*\(|\bCHANGES_REQUESTED\b|\bFIX_NOW\b)",
+    re.IGNORECASE,
+)
+_AUDIT_GO_ONLY_RE = re.compile(
+    r"Verdict\*{0,2}:?\s*[`*]{0,2}GO\b",
+    re.IGNORECASE,
 )
 _BG_CMD_FAIL_RE = re.compile(
     r"finished with result:\s*\n(?:Duration:[^\n]*\n)?Command exited with code ([1-9]\d*)\."
@@ -211,6 +221,7 @@ def extract_transcript_fault_signals(events: Sequence[Mapping[str, Any]]) -> dic
     s1_gate_cmd_failures = 0
     s3_cold_audit_catches = 0
     s3_train_catches = 0
+    audit_send_back_count = 0
     pending_pr_create_window = 0
 
     def _record_pr(slug: str, pr_num: int, role: str) -> None:
@@ -278,6 +289,9 @@ def extract_transcript_fault_signals(events: Sequence[Mapping[str, Any]]) -> dic
                     s3_train_catches += 1
                 elif _GATE_OUTPUT_RE.search(content):
                     s1_gate_cmd_failures += 1
+            elif "sender=" in content[:200] and "/task-" not in content[:200]:
+                if _AUDIT_SEND_BACK_RE.search(content) and not _AUDIT_GO_ONLY_RE.search(content[:600]):
+                    audit_send_back_count += 1
         elif ev_type == "PLANNER_RESPONSE":
             if _COLD_AUDIT_CATCH_RE.search(content):
                 s3_cold_audit_catches += 1
@@ -291,6 +305,7 @@ def extract_transcript_fault_signals(events: Sequence[Mapping[str, Any]]) -> dic
         "s1_gate_cmd_failures": s1_gate_cmd_failures,
         "s3_cold_audit_catches": s3_cold_audit_catches,
         "s3_train_catches": s3_train_catches,
+        "audit_send_back_count": audit_send_back_count,
     }
 
 

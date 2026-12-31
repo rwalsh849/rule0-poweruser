@@ -29,6 +29,7 @@ _TAIL_TRANSCRIPT_LINES: int = 20
 _MIN_FINDING_LINE_LEN: int = 20
 _MAX_SAMPLE_LEN: int = 180
 _TOP_REPOS_DISPLAY: int = 5
+_TOP_SEND_BACK_SESSIONS: int = 10
 _SQLITE_BUSY_TIMEOUT_SEC: float = 30.0
 
 GRADUATION_TABLES_SQL = """
@@ -410,6 +411,62 @@ def build_graduation_report(
             }
         )
 
+    # Audit agent send-back summary from subagent_sessions (when column is present)
+    sess_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(subagent_sessions)").fetchall()}
+    send_backs_summary: dict[str, Any] = {
+        "sessions_with_send_backs": 0,
+        "total_send_backs": 0,
+        "by_repo": {},
+        "top_sessions": [],
+    }
+    if "audit_send_back_count" in sess_cols:
+        sb_clauses = ["audit_send_back_count > 0"]
+        sb_params: list[Any] = []
+        if days is not None and days > 0:
+            sb_clauses.append("started_at_utc >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)")
+            sb_params.append(f"-{int(days)} days")
+        if repo and repo.strip():
+            sb_clauses.append("repo_alias = ?")
+            sb_params.append(repo.strip())
+        sb_rows = conn.execute(
+            f"""
+            SELECT conversation_id, COALESCE(repo_alias, 'unknown') AS repo_alias,
+                   COALESCE(role, '') AS role,
+                   COALESCE(model_family, '') AS model_family,
+                   COALESCE(effort_tier, '') AS effort_tier,
+                   audit_send_back_count, ROUND(bcu_5x_10pct, 1) AS bcu, started_at_utc
+            FROM subagent_sessions
+            WHERE {' AND '.join(sb_clauses)}
+            ORDER BY audit_send_back_count DESC, bcu_5x_10pct DESC
+            """,
+            sb_params,
+        ).fetchall()
+        sb_by_repo: Counter[str] = Counter()
+        top_sb: list[dict[str, Any]] = []
+        total_sb = 0
+        for row in sb_rows:
+            cnt = int(row[5] or 0)
+            total_sb += cnt
+            sb_by_repo[str(row[1])] += cnt
+            if len(top_sb) < _TOP_SEND_BACK_SESSIONS:
+                top_sb.append(
+                    {
+                        "conversation_id": str(row[0]),
+                        "repo_alias": str(row[1]),
+                        "role": str(row[2]),
+                        "model": f"{row[3]}/{row[4]}".strip("/"),
+                        "audit_send_back_count": cnt,
+                        "bcu": float(row[6] or 0.0),
+                        "started_at_utc": str(row[7] or ""),
+                    }
+                )
+        send_backs_summary = {
+            "sessions_with_send_backs": len(sb_rows),
+            "total_send_backs": total_sb,
+            "by_repo": dict(sb_by_repo.most_common()),
+            "top_sessions": top_sb,
+        }
+
     return {
         "taxonomy_version": GRADUATION_TAXONOMY_VERSION,
         "window_days": days,
@@ -420,6 +477,7 @@ def build_graduation_report(
             "finding_lines": sum(cat_lines.values()),
             "categories_hit": len(categories),
         },
+        "audit_send_backs": send_backs_summary,
         "categories": categories,
     }
 
@@ -449,6 +507,17 @@ def _print_report_table(report: dict[str, Any]) -> None:
         print(f"{item['sessions']:8d}  {item['finding_lines']:6d}  {item['label']:<54}  {repos_str}")
         if item.get("cli_target"):
             print(f"                  -> CLI target: {item['cli_target']}")
+    sb = report.get("audit_send_backs")
+    if isinstance(sb, dict) and sb.get("total_send_backs", 0) > 0:
+        print(
+            f"\nAudit Agent Send-Backs: {sb['total_send_backs']} total across "
+            f"{sb['sessions_with_send_backs']} sessions"
+        )
+        for s in sb.get("top_sessions", []):
+            print(
+                f"  - {s['conversation_id'][:8]} [{s['repo_alias']}] {s['role']} "
+                f"({s['model']}): {s['audit_send_back_count']} send-backs, {s['bcu']} BCU"
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
