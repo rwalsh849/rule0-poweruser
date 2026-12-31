@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.16 (2026-12-31)
+
+Drop-in patch release adding incremental SQLite S3-to-S1 graduation auditing (`poweruser graduation-audit`) and `audit_send_back_count` tracking for pre-main audit send-backs (`#61`, PR #62).
+
+### Added
+- **Incremental S3-to-S1 Graduation Audit (`poweruser/graduation_audit.py`, `poweruser/cli.py`, `poweruser/subagent_stats.py`, `tests/test_graduation_audit.py` — `#61`, PR #62):**
+  - Added idempotent SQLite tables `session_s3_graduation_state` and `session_s3_findings` keyed by `(conversation_id, classifier_version, log_mtime_ns, log_size_bytes)` so rolling 30-day audits analyze each completed audit transcript once and skip already-analyzed sessions on subsequent runs.
+  - Added `poweruser graduation-audit [--days N] [--json] [--recompute]` CLI reporting recurring S3 audit finding categories, per-repo counts, S3-to-S1 CLI graduation candidates, and audit send-back summaries.
+- **Audit Send-Back Count Tracking (`poweruser/_subagent_faults.py`, `poweruser/subagent_stats.py`, `tests/test_graduation_audit.py` — `#61`, PR #62):**
+  - Added `audit_send_back_count` extraction and SQLite column migration on `subagent_sessions` to count `NO-GO` / send-back audit verdicts per session alongside `s3_audit_verdict`.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.2.15` → `0.2.16`):** Zero breaking CLI, SQLite schema, or config changes. Existing SQLite databases auto-migrate idempotently on first open; run `poweruser subagent-sync --repair-metadata` to backfill `audit_send_back_count` on historical sessions.
+- **Recommended companion trio:** `pip install -U "rule0==2.6.0" "rule0-sdid==0.16.0" "rule0-poweruser==0.2.16"`.
+
 ## 0.2.15 (2026-12-30)
 
 Drop-in patch release adding the 3-arm Rule 0 enforcement causal ablation harness (`spec_only_polite` vs `spec_only_yelling` vs `rule0_enforced`, `#52`, PR #53), filtered `.venv` & script stripping + `PLANNER_RESPONSE` transcript auditing (PR #55), unstripped post-hoc oracle reconciliation (PR #56), and `holdout_worktree` `.venv` symlinking before blinded post-hoc gates (`#59`, PR #60).
