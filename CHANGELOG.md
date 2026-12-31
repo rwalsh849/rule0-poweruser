@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 (2026-12-31)
+
+Minor security release aligning `poweruser queue list`, `next`, and `claim` with `rule0 v2.7.0`'s default-on **Public-Repo Issue Author Trust Guard** (`#64`, PR #65).
+
+### Added
+- **Public-Repo Issue Author Trust Guard in Queue Operations (`poweruser/config.py`, `poweruser/_queue_lifecycle.py`, `poweruser/queue.py`, `tests/test_queue.py` — `#64`, PR #65):**
+  - Added `rule0.enforce_public_issue_author_guard` (`bool`, default `true`) and `rule0.trusted_issue_authors` (`tuple[str, ...]`, default `()`) to `Rule0RefConfig`.
+  - Added pure-stdlib `is_trusted_public_issue_author()`, `is_github_repo_public()`, `filter_public_repo_issues()`, and `check_public_repo_issue_claim_author()`.
+  - Updated `list_queue()` (backing `list`, `next`, and `watch`) and `claim_issue()` to exclude untrusted external issues and fail closed (`[PublicIssueAuthorGuard]`) on `PUBLIC` GitHub repositories while leaving `PRIVATE`/`INTERNAL` repos, opt-out configs, and local JSONL trackers unaffected.
+
+### Upgrade Notes
+- **New default-ON behavior (`0.2.16` → `0.3.0`):** On `PUBLIC` GitHub repositories, `poweruser queue list`/`next`/`claim` now only consider issues authored by the repository owner (`OWNER`) or accounts listed in `rule0.trusted_issue_authors`. Set `"rule0": {"enforce_public_issue_author_guard": false}` in `.agents/rule0.json` to opt out. Private/internal repositories and local JSONL queues are unaffected.
+- **Recommended companion trio:** `pip install -U "rule0==2.7.0" "rule0-sdid==0.17.0" "rule0-poweruser==0.3.0"`.
+
 ## 0.2.16 (2026-12-31)
 
 Drop-in patch release adding incremental SQLite S3-to-S1 graduation auditing (`poweruser graduation-audit`) and `audit_send_back_count` tracking for pre-main audit send-backs (`#61`, PR #62).
