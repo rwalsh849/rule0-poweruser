@@ -1092,3 +1092,149 @@ def cleanup_push_issue_labels(
         "skipped_non_issue": skipped_non_issue,
         "skipped_not_found": skipped_not_found,
     }
+
+
+def _normalize_author_login(raw: str) -> str:
+    cleaned = str(raw or "").strip().strip("'\"")
+    if not cleaned:
+        return ""
+    return cleaned.lstrip("@").lower()
+
+
+def is_trusted_public_issue_author(
+    issue: Mapping[str, Any],
+    *,
+    repo: str,
+    trusted_authors: Sequence[str] = (),
+) -> Tuple[bool, str]:
+    """Return ``(is_trusted, author_label)`` for a GitHub issue payload (REST or GraphQL)."""
+    raw_assoc = issue.get("author_association")
+    if raw_assoc is None:
+        raw_assoc = issue.get("authorAssociation")
+    assoc = str(raw_assoc).strip().upper() if isinstance(raw_assoc, str) else ""
+
+    login = ""
+    for key in ("user", "author"):
+        raw_actor = issue.get(key)
+        if isinstance(raw_actor, Mapping):
+            raw_login = raw_actor.get("login")
+            if isinstance(raw_login, str) and raw_login.strip():
+                login = raw_login.strip()
+                break
+        elif isinstance(raw_actor, str) and raw_actor.strip():
+            login = raw_actor.strip()
+            break
+
+    allowed: Set[str] = set()
+    clean_repo = str(repo or "").strip()
+    if "/" in clean_repo:
+        owner = clean_repo.split("/", 1)[0].strip().lower()
+        if owner:
+            allowed.add(owner)
+    for raw_t in trusted_authors:
+        norm_t = _normalize_author_login(raw_t)
+        if norm_t:
+            allowed.add(norm_t)
+
+    norm_login = _normalize_author_login(login)
+    if assoc == "OWNER" or (norm_login and norm_login in allowed):
+        return True, (login or assoc or "OWNER")
+    return False, (login or assoc or "unknown")
+
+
+def _has_issue_author_metadata(issue: Mapping[str, Any]) -> bool:
+    return any(k in issue for k in ("user", "author", "author_association", "authorAssociation"))
+
+
+def is_github_repo_public(
+    repo: str,
+    token: str,
+    requester: Any,
+    *,
+    github_api_base: str = "https://api.github.com",
+) -> Optional[bool]:
+    """Return ``True`` if GitHub repo is PUBLIC, ``False`` if private/internal, or ``None`` if unavailable."""
+    clean_repo = str(repo or "").strip()
+    if "/" not in clean_repo:
+        return None
+    try:
+        resp = requester("GET", f"{github_api_base}/repos/{clean_repo}", None, token)
+    except (WorkQueueError, KeyError, ValueError, RuntimeError):
+        return None
+    if not isinstance(resp, Mapping):
+        return None
+    raw_vis = resp.get("visibility")
+    if isinstance(raw_vis, str) and raw_vis.strip():
+        norm = raw_vis.strip().lower()
+        if norm == "public":
+            return True
+        if norm in ("private", "internal"):
+            return False
+    raw_priv = resp.get("private")
+    if isinstance(raw_priv, bool):
+        return not raw_priv
+    return None
+
+
+def filter_public_repo_issues(
+    issues: List[Dict[str, Any]],
+    *,
+    repo: str,
+    cfg: Any,
+    token: str,
+    requester: Any,
+    tracker: Any,
+    github_api_base: str = "https://api.github.com",
+) -> List[Dict[str, Any]]:
+    """Filter untrusted external issues on PUBLIC GitHub repos when `enforce_public_issue_author_guard` is active."""
+    if getattr(tracker, "backend_name", "") != "github" or not cfg.rule0.enforce_public_issue_author_guard:
+        return issues
+    if not any(_has_issue_author_metadata(item) for item in issues if isinstance(item, Mapping)):
+        return issues
+    eff_repo = str(repo or cfg.github_repo or getattr(tracker, "target_name", "") or "").strip()
+    if is_github_repo_public(eff_repo, token, requester, github_api_base=github_api_base) is not True:
+        return issues
+    return [
+        item
+        for item in issues
+        if isinstance(item, Mapping)
+        and is_trusted_public_issue_author(
+            item,
+            repo=eff_repo,
+            trusted_authors=cfg.rule0.trusted_issue_authors,
+        )[0]
+    ]
+
+
+def check_public_repo_issue_claim_author(
+    issue: Any,
+    *,
+    issue_key: Any,
+    repo: str,
+    cfg: Any,
+    token: str,
+    requester: Any,
+    tracker: Any,
+    github_api_base: str = "https://api.github.com",
+) -> None:
+    """Fail closed when claiming an untrusted external issue on a PUBLIC GitHub repository."""
+    if (
+        getattr(tracker, "backend_name", "") != "github"
+        or not cfg.rule0.enforce_public_issue_author_guard
+        or not isinstance(issue, Mapping)
+        or not _has_issue_author_metadata(issue)
+    ):
+        return
+    eff_repo = str(repo or cfg.github_repo or getattr(tracker, "target_name", "") or "").strip()
+    trusted_ok, author_label = is_trusted_public_issue_author(
+        issue,
+        repo=eff_repo,
+        trusted_authors=cfg.rule0.trusted_issue_authors,
+    )
+    if not trusted_ok and is_github_repo_public(eff_repo, token, requester, github_api_base=github_api_base) is True:
+        owner_hint = eff_repo.split("/", 1)[0] if "/" in eff_repo else "the repository owner"
+        raise WorkQueueError(
+            f"[PublicIssueAuthorGuard] Issue #{issue_key} on PUBLIC repository `{eff_repo}` was authored by "
+            f"untrusted account `{author_label}` (expected repository owner `{owner_hint}` or an entry in "
+            "`rule0.trusted_issue_authors`)."
+        )

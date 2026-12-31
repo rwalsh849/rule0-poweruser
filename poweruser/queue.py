@@ -39,11 +39,11 @@ from poweruser._queue_lifecycle import (
     NEEDS_DESIGN_APPROVAL_LABEL,
     WORKTREE_HARD_BLOCKING_LABELS,
     apply_pr_area_labels as _apply_pr_area_labels_impl,
-    cleanup_push_issue_labels,
+    check_public_repo_issue_claim_author, cleanup_push_issue_labels,
     create_git_worktree,
     extract_closing_issue_numbers as extract_closing_issue_numbers,
     extract_pr_closing_issues as extract_pr_closing_issues,
-    infer_pr_area_labels as _infer_pr_area_labels_impl,
+    filter_public_repo_issues, infer_pr_area_labels as _infer_pr_area_labels_impl,
     is_active_claim_label,
     load_pr_body_file as load_pr_body_file,
     load_pr_metadata_from_event_file as load_pr_metadata_from_event_file,
@@ -904,7 +904,7 @@ def list_queue(
     tracker: Optional[IssueTrackerBackend] = None,
 ) -> Dict[str, Any]:
     eff_tracker = _resolve_effective_tracker(repo, token, requester, tracker)
-    issues = eff_tracker.list_open_issues()
+    issues = filter_public_repo_issues(eff_tracker.list_open_issues(), repo=repo, cfg=cfg, token=token, requester=requester, tracker=eff_tracker, github_api_base=GITHUB_API_BASE)
     norm_area = normalize_area_labels([area_filter], cfg)[0] if area_filter else None
     known_areas = set(cfg.queue.area_labels.keys())
     claimable: List[Dict[str, Any]] = []
@@ -1156,6 +1156,7 @@ def claim_issue(
     issue_state = str(issue.get("state") or "open").strip().lower()
     if issue_state != "open":
         raise WorkQueueError(f"Issue #{issue_key} is {issue_state!r} and cannot be claimed.")
+    check_public_repo_issue_claim_author(issue, issue_key=issue_key, repo=repo, cfg=cfg, token=token, requester=requester, tracker=eff_tracker, github_api_base=GITHUB_API_BASE)
 
     labels = set(_extract_label_names(issue))
     blocking_set = WORKTREE_HARD_BLOCKING_LABELS if (create_worktree and stage == "impl") else BLOCKING_QUEUE_LABELS
