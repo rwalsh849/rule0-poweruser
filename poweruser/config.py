@@ -155,6 +155,8 @@ class Rule0RefConfig:
     disabled_plugins: tuple[str, ...] = ()
     skip_dirs: tuple[str, ...] = (".git", "__pycache__", "node_modules", ".venv", ".local_env")
     use_ast_cache: bool = True
+    enforce_public_issue_author_guard: bool = True
+    trusted_issue_authors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -411,6 +413,12 @@ def _parse_rule0_ref(raw: Mapping[str, Any]) -> Rule0RefConfig:
             (".git", "__pycache__", "node_modules", ".venv", ".local_env"),
         ),
         use_ast_cache=bool(raw.get("use_ast_cache", True)),
+        enforce_public_issue_author_guard=_require_bool(
+            raw.get("enforce_public_issue_author_guard"),
+            "rule0.enforce_public_issue_author_guard",
+            True,
+        ),
+        trusted_issue_authors=_as_str_tuple(raw.get("trusted_issue_authors"), ()),
     )
 
 
