@@ -120,12 +120,22 @@ _GH_PR_CREATING_OUT_RE = re.compile(r"Creating pull request for\b")
 _CMD_FAIL_PREFIX_RE = re.compile(
     r"^(?:(?:Created At|Completed At):[^\n]*\n)*Command exited with code ([1-9]\d*)\."
 )
+_SYSTEM_MSG_HEADER_SCAN_CHARS: int = 400
+_AUDIT_CLEAN_SCAN_CHARS: int = 900
+_SYSTEM_MSG_SENDER_RE = re.compile(r"\[Message\][^\n]*?\bsender=([^\s\n]+)")
 _AUDIT_SEND_BACK_RE = re.compile(
-    r"(?:Verdict\*{0,2}:?\s*[`*]{0,2}NO-GO\b|\bNO-GO\s*\(|\bCHANGES_REQUESTED\b|\bFIX_NOW\b)",
+    r"(?:Verdict\*{0,2}:?\s*[`*]{0,2}(?:NO-GO|FAIL|COLD_AUDIT:\s*FAIL)\b|\bNO-GO\s*\(|\bCHANGES_REQUESTED\b|\bFIX_NOW\b)",
     re.IGNORECASE,
 )
-_AUDIT_GO_ONLY_RE = re.compile(
-    r"Verdict\*{0,2}:?\s*[`*]{0,2}GO\b",
+_AUDIT_CLEAN_OR_REVERIFY_RE = re.compile(
+    r"(?:Verdict\*{0,2}:?\s*[`*]{0,2}(?:GO|PASS|CLEAN)\b|"
+    r"COLD_AUDIT:\s*(?:PASS|CLEAN)\b|"
+    r"Re-Verification[^\n]{0,80}\bCLEAN\b|"
+    r"\bFIX_NOW\b\s*[:=]\s*`?0\b|"
+    r"\b(?:0|zero)\s+(?:remaining\s+)?`?FIX_NOW\b|"
+    r"\b(?:all\s+)?(?:\d+\s+)?(?:(?:P[012]|FIX_NOW)\s+)+(?:and\s+\d+\s+P[012]\s+)?findings"
+    r"(?:\s+from\s+[^\n]{0,40})?\s+have\s+been\s+(?:resolved|fixed)\b|"
+    r"\bconfirm\s+`?CLEAN`?\s*\(or\s+report\s+any\s+remaining\s+`?FIX_NOW`?\))",
     re.IGNORECASE,
 )
 _BG_CMD_FAIL_RE = re.compile(
@@ -222,6 +232,7 @@ def extract_transcript_fault_signals(events: Sequence[Mapping[str, Any]]) -> dic
     s3_cold_audit_catches = 0
     s3_train_catches = 0
     audit_send_back_count = 0
+    incoming_agent_msg_count = 0
     pending_pr_create_window = 0
 
     def _record_pr(slug: str, pr_num: int, role: str) -> None:
@@ -289,9 +300,16 @@ def extract_transcript_fault_signals(events: Sequence[Mapping[str, Any]]) -> dic
                     s3_train_catches += 1
                 elif _GATE_OUTPUT_RE.search(content):
                     s1_gate_cmd_failures += 1
-            elif "sender=" in content[:200] and "/task-" not in content[:200]:
-                if _AUDIT_SEND_BACK_RE.search(content) and not _AUDIT_GO_ONLY_RE.search(content[:600]):
-                    audit_send_back_count += 1
+            else:
+                sender_m = _SYSTEM_MSG_SENDER_RE.search(content[:_SYSTEM_MSG_HEADER_SCAN_CHARS])
+                if sender_m is not None and "/task-" not in sender_m.group(1):
+                    incoming_agent_msg_count += 1
+                    if incoming_agent_msg_count >= 2:
+                        msg_body = content[sender_m.end() :]
+                        if _AUDIT_SEND_BACK_RE.search(msg_body) and not _AUDIT_CLEAN_OR_REVERIFY_RE.search(
+                            msg_body[:_AUDIT_CLEAN_SCAN_CHARS]
+                        ):
+                            audit_send_back_count += 1
         elif ev_type == "PLANNER_RESPONSE":
             if _COLD_AUDIT_CATCH_RE.search(content):
                 s3_cold_audit_catches += 1
