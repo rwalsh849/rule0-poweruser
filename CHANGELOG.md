@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.1 (2027-01-01)
+
+Drop-in patch release fixing `audit_send_back_count` transcript extraction, tightening S3 graduation finding accuracy (`taxonomy v1.2`), and adding Rust safety idiom coverage plus `--lang`, `--since`, and `--exclude-category` filters to `poweruser graduation-audit` (PR #67).
+
+### Fixed
+- **`audit_send_back_count` Extraction Offset & False Positives (`poweruser/_subagent_faults.py`, `tests/test_graduation_audit.py` — PR #67):**
+  - Replaced `"sender=" in content[:200]` with `_SYSTEM_MSG_SENDER_RE` over the first 400 characters so the 201-character Antigravity `SYSTEM_MESSAGE` preamble no longer hides `sender=`.
+  - Skips the first inter-agent `SYSTEM_MESSAGE` (initial task brief) and suppresses `PASS`/`CLEAN`/`GO`/`FIX_NOW: 0` verdicts and coordinator re-verification prompts.
+- **S3 Graduation Finding Inflation (`poweruser/graduation_audit.py` — PR #67):**
+  - Added `_decode_message_blob()` to unwrap double-JSON-encoded `send_message` payloads and unescape literal `\n` sequences so finding lines are matched individually instead of matching all categories on a single line.
+  - Added `_is_clean_report_blob()` and tightened `_ZERO_FINDING_LINE_RE` to exclude `CLEAN`/`PASS`/`GO` re-verification reports and zero-blocker summaries.
+
+### Added
+- **Rust Safety Idiom Coverage & Report Filters (`poweruser/graduation_audit.py`, `tests/test_graduation_audit.py` — PR #67):**
+  - Added `rust_safety_idioms` (`let _ =`, `.ok()`, `unwrap`, `expect`, `panic!`, `unsafe`, narrowing `as` casts, `Mutex` poison, `CARGO_TARGET_DIR`, `build.rs`) with `cargo clippy` + `rule0 guard` Rust `src/bin/` targets, and expanded `broad_except_fail_open` for Rust swallowers.
+  - Added idempotent `lang` column (`rust`/`python`/`mixed`/`unknown`) on `session_s3_findings`, `by_lang` per-category breakdown, and CLI flags `--lang`, `--since`, and `--exclude-category`.
+  - Bumped `GRADUATION_TAXONOMY_VERSION` to `"1.2"`.
+
+### Upgrade Notes
+- **Automatic re-indexing (`0.3.0` → `0.3.1`):** Running `poweruser graduation-audit` will automatically migrate `session_s3_findings` (adding `lang`) and re-index cached transcripts under taxonomy `v1.2`.
+- **Recommended companion trio:** `pip install -U "rule0==2.8.0" "rule0-sdid==0.18.0" "rule0-poweruser==0.3.1"`.
+
 ## 0.3.0 (2026-12-31)
 
 Minor security release aligning `poweruser queue list`, `next`, and `claim` with `rule0 v2.7.0`'s default-on **Public-Repo Issue Author Trust Guard** (`#64`, PR #65).
