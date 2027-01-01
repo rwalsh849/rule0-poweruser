@@ -181,6 +181,234 @@ class TestGraduationAudit(unittest.TestCase):
         sigs = extract_transcript_fault_signals(events)
         self.assertEqual(sigs["audit_send_back_count"], 2)
 
+    def test_extract_audit_send_back_count_handles_full_preamble_and_filters_false_positives(self) -> None:
+        from poweruser._subagent_faults import extract_transcript_fault_signals
+
+        preamble = (
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+            "It is provided by the system as important information to pay attention to.\n\n"
+            "<SYSTEM_MESSAGE>\n"
+        )
+        # Verify the real Antigravity preamble pushes `sender=` past index 200
+        sample_hdr = f"{preamble}[Message] timestamp=2027-01-01T10:15:21Z sender=auditor-1"
+        self.assertGreaterEqual(sample_hdr.find("sender="), 200)
+
+        events = [
+            # 1st inter-agent message (initial task brief mentioning FIX_NOW rubric) -> must NOT count
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": (
+                    f"{preamble}[Message] timestamp=2027-01-01T10:00:00Z sender=parent-id "
+                    "priority=MESSAGE_PRIORITY_HIGH content=Classify every finding strictly as `FIX_NOW` or `LOG_ISSUE`."
+                ),
+            },
+            # Real send-back with full preamble (sender= at offset 201) -> counts (1)
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": (
+                    f"{preamble}[Message] timestamp=2027-01-01T10:15:21Z sender=auditor-1 "
+                    "priority=MESSAGE_PRIORITY_HIGH content=## Cold-Context Diff Audit\n**Disposition:** 2 `P1 FIX_NOW`"
+                ),
+            },
+            # Clean PASS with FIX_NOW: 0 -> must NOT count
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": (
+                    f"{preamble}[Message] timestamp=2027-01-01T10:20:00Z sender=auditor-2 "
+                    "priority=MESSAGE_PRIORITY_HIGH content=Counts: `P0: 0, P1: 0` (`FIX_NOW: 0`)\n- **Verdict:** **PASS**"
+                ),
+            },
+            # Clean re-verification recapping zero remaining FIX_NOW blockers -> must NOT count
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": (
+                    f"{preamble}[Message] timestamp=2027-01-01T10:25:00Z sender=auditor-3 "
+                    "priority=MESSAGE_PRIORITY_HIGH content=## Cold-Context Re-Verification — **`CLEAN`**\n"
+                    "All 6 findings have been verified fixed with zero remaining `FIX_NOW` blockers."
+                ),
+            },
+            # Coordinator asking an auditor to re-verify resolved findings -> must NOT count
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": (
+                    f"{preamble}[Message] timestamp=2027-01-01T10:28:00Z sender=parent-id "
+                    "priority=MESSAGE_PRIORITY_HIGH content=All 4 FIX_NOW findings have been resolved; "
+                    "please confirm `CLEAN` (or report any remaining `FIX_NOW`)."
+                ),
+            },
+            # Second real send-back (Verdict: COLD_AUDIT: FAIL) -> counts (2)
+            {
+                "type": "SYSTEM_MESSAGE",
+                "content": (
+                    f"{preamble}[Message] timestamp=2027-01-01T10:35:00Z sender=auditor-4 "
+                    "priority=MESSAGE_PRIORITY_HIGH content=**Verdict:** `COLD_AUDIT: FAIL` — 1 `P1 FIX_NOW`"
+                ),
+            },
+        ]
+        sigs = extract_transcript_fault_signals(events)
+        self.assertEqual(sigs["audit_send_back_count"], 2)
+
+    def test_unescapes_json_encoded_send_message_and_skips_clean_reverification(self) -> None:
+        import tempfile
+        from poweruser.graduation_audit import extract_s3_findings_from_transcript
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Double-JSON-encoded send_message payload (real Antigravity format):
+            # only the P1 line should match its own category, NOT the whole report as one line.
+            t_fail = root / "fail.jsonl"
+            raw_report = (
+                "## Cold-Context Diff Audit\n\n"
+                "**Verdict:** `COLD_AUDIT: FAIL`\n"
+                "Context note: cache, phase, limit, and fallback modules were inspected and clean.\n"
+                "- **P1 (`FIX_NOW`)**: Non-finite NaN sentinel crashes bounds check\n"
+            )
+            _write_transcript(t_fail, json.dumps(raw_report))
+            res_fail = extract_s3_findings_from_transcript(t_fail)
+            self.assertEqual(set(res_fail.keys()), {"numeric_bounds_sentinel"})
+            self.assertEqual(res_fail["numeric_bounds_sentinel"][0], 1)
+
+            # CLEAN re-verification recapping prior fixed findings must yield 0 categories.
+            t_clean = root / "clean.jsonl"
+            clean_report = (
+                "## Cold-Context Re-Verification (`#1330`) — **`CLEAN`**\n\n"
+                "All 6 findings from the prior cold-context audit have been verified fixed "
+                "with zero remaining `FIX_NOW` blockers:\n"
+                "1. P1 cache invalidation & NaN bounds check fixed.\n"
+            )
+            _write_transcript(t_clean, json.dumps(clean_report))
+            res_clean = extract_s3_findings_from_transcript(t_clean)
+            self.assertEqual(res_clean, {})
+
+    def test_since_cutoff_and_exclude_category_filters(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "stats.sqlite"
+            t_old = root / "old.jsonl"
+            t_new = root / "new.jsonl"
+            _write_transcript(t_old, "- P1: Cache invalidation stale after partial write\n")
+            _write_transcript(
+                t_new,
+                "- P1: Broad except Exception swallows error silently\n"
+                "- P1: Non-finite NaN sentinel crashes bounds clamp\n",
+            )
+            conn = open_db(db_path)
+            try:
+                _insert_session(
+                    conn,
+                    cid="sess-pre-grad",
+                    repo_alias="repo-a",
+                    role="Cold Diff Auditor",
+                    started_at_utc="2026-12-30T12:00:00Z",
+                    transcript_path=t_old,
+                    transcript_sha256="sha-old",
+                )
+                _insert_session(
+                    conn,
+                    cid="sess-post-grad",
+                    repo_alias="repo-a",
+                    role="Cold Diff Auditor",
+                    started_at_utc="2027-01-01T08:00:00Z",
+                    transcript_path=t_new,
+                    transcript_sha256="sha-new",
+                )
+                sync_graduation_findings(conn, brain_dir=root)
+
+                rep = build_graduation_report(
+                    conn,
+                    since="2027-01-01",
+                    exclude_categories=["broad_except_fail_open"],
+                )
+                self.assertEqual(rep["since_filter"], "2027-01-01T00:00:00Z")
+                self.assertEqual(rep["excluded_categories"], ["broad_except_fail_open"])
+                self.assertEqual(rep["totals"]["sessions_with_findings"], 1)
+                self.assertEqual([c["category_id"] for c in rep["categories"]], ["numeric_bounds_sentinel"])
+            finally:
+                conn.close()
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(
+                    [
+                        "graduation-audit",
+                        "--db-path",
+                        str(db_path),
+                        "--no-sync",
+                        "--since",
+                        "2027-01-01",
+                        "--exclude-category",
+                        "broad_except_fail_open,cache_state_persistence",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual([c["category_id"] for c in payload["categories"]], ["numeric_bounds_sentinel"])
+
+    def test_rust_safety_idioms_and_lang_filter(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "stats.sqlite"
+            t_rs = root / "rust_audit.jsonl"
+            t_py = root / "py_audit.jsonl"
+            _write_transcript(
+                t_rs,
+                "## Cold-Context Diff Audit\n"
+                "- P0 (`FIX_NOW`): Unannotated `let _ =` swallower in `crate_core/src/bin/daemon.rs:911`\n"
+                "- P1 (`FIX_NOW`): `unwrap()` panics on malformed frame in `crate_core/src/parser.rs:42`\n",
+            )
+            _write_transcript(
+                t_py,
+                "- P1 (`FIX_NOW`): Broad except Exception swallows error in `src/handler.py:55`\n",
+            )
+            conn = open_db(db_path)
+            try:
+                _insert_session(
+                    conn,
+                    cid="sess-rust-1",
+                    repo_alias="repo-a",
+                    role="Cold Diff Auditor",
+                    started_at_utc="2027-01-01T09:00:00Z",
+                    transcript_path=t_rs,
+                    transcript_sha256="sha-rs",
+                )
+                _insert_session(
+                    conn,
+                    cid="sess-py-1",
+                    repo_alias="repo-a",
+                    role="Cold Diff Auditor",
+                    started_at_utc="2027-01-01T09:05:00Z",
+                    transcript_path=t_py,
+                    transcript_sha256="sha-py",
+                )
+                sync_graduation_findings(conn, brain_dir=root)
+
+                rep_rs = build_graduation_report(conn, lang="rust")
+                self.assertEqual(rep_rs["lang_filter"], "rust")
+                self.assertEqual(rep_rs["totals"]["sessions_with_findings"], 1)
+                rs_cats = {c["category_id"]: c for c in rep_rs["categories"]}
+                self.assertIn("rust_safety_idioms", rs_cats)
+                self.assertIn("broad_except_fail_open", rs_cats)
+                self.assertEqual(rs_cats["rust_safety_idioms"]["by_lang"], {"rust": 1})
+
+                rep_py = build_graduation_report(conn, lang="python")
+                self.assertEqual(rep_py["totals"]["sessions_with_findings"], 1)
+                self.assertEqual([c["category_id"] for c in rep_py["categories"]], ["broad_except_fail_open"])
+            finally:
+                conn.close()
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["graduation-audit", "--db-path", str(db_path), "--no-sync", "--lang", "rust", "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["lang_filter"], "rust")
+            self.assertIn("rust_safety_idioms", {c["category_id"] for c in payload["categories"]})
+
 
 if __name__ == "__main__":
     unittest.main()

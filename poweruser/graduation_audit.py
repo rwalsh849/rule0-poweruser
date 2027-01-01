@@ -24,10 +24,11 @@ from typing import Any
 
 from poweruser.config import resolve_subagent_db_path
 
-GRADUATION_TAXONOMY_VERSION: str = "1.0"
+GRADUATION_TAXONOMY_VERSION: str = "1.2"
 _TAIL_TRANSCRIPT_LINES: int = 20
 _MIN_FINDING_LINE_LEN: int = 20
 _MAX_SAMPLE_LEN: int = 180
+_CLEAN_REPORT_HEADER_SCAN_CHARS: int = 600
 _TOP_REPOS_DISPLAY: int = 5
 _TOP_SEND_BACK_SESSIONS: int = 10
 _SQLITE_BUSY_TIMEOUT_SEC: float = 30.0
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS session_s3_findings (
     finding_lines INTEGER NOT NULL DEFAULT 0,
     sample_finding TEXT,
     taxonomy_version TEXT NOT NULL,
+    lang TEXT NOT NULL DEFAULT 'unknown',
     PRIMARY KEY (conversation_id, category_id)
 );
 
@@ -60,7 +62,22 @@ CREATE INDEX IF NOT EXISTS idx_session_s3_findings_repo_date
 
 _FINDING_SEVERITY_RE = re.compile(r"\b(?:P0|P1|P2|FIX_NOW|BLOCKER|HIGH|CRITICAL)\b")
 _ZERO_FINDING_LINE_RE = re.compile(
-    r"0\s+P0\s*/\s*0\s+P1|NO\s+FINDINGS|Verdict[^\n]*\bGO\b|\*\*P0:\*\*\s*`?0`?|\*\*P1:\*\*\s*`?0`?",
+    r"0\s+P0\s*/\s*0\s+P1|NO\s+FINDINGS|"
+    r"Verdict[^\n]*\b(?:GO|PASS|CLEAN)\b|"
+    r"\*\*P0:\*\*\s*`?0`?|\*\*P1:\*\*\s*`?0`?|"
+    r"\bFIX_NOW\b\s*[:=]\s*`?0\b|\b(?:0|zero)\s+(?:remaining\s+)?`?FIX_NOW\b|"
+    r"verified\s+fixed\s+with\s+zero\s+remaining",
+    re.IGNORECASE,
+)
+_CLEAN_REPORT_HEADER_RE = re.compile(
+    r"(?:Verdict\*{0,2}:?\s*[`*]{0,2}(?:GO|PASS|CLEAN)\b|"
+    r"COLD_AUDIT:\s*(?:PASS|CLEAN)\b|"
+    r"Re-Verification[^\n]{0,80}\bCLEAN\b|"
+    r"\bzero\s+remaining\s+`?FIX_NOW`?\s+blockers?\b)",
+    re.IGNORECASE,
+)
+_BLOCKING_VERDICT_RE = re.compile(
+    r"(?:Verdict\*{0,2}:?\s*[`*]{0,2}(?:NO-GO|FAIL|COLD_AUDIT:\s*FAIL)\b|\bNO-GO\s*\(|COLD_AUDIT:\s*FAIL\b)",
     re.IGNORECASE,
 )
 
@@ -100,10 +117,12 @@ GRADUATION_TAXONOMY: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
         "broad_except_fail_open",
         "Broad except / swallowed error / fail-open fallback",
         re.compile(
-            r"broad.?except|except exception|swallow|fail.?open|silent(?:ly)? (?:ignore|drop|fallback|skip)|fallback|mask(?:ed|ing)? error",
+            r"broad.?except|except exception|swallow|fail.?open|"
+            r"silent(?:ly)? (?:ignore|drop|fallback|skip)|fallback|mask(?:ed|ing)? error|"
+            r"\blet\s+_\s*=|\.ok\(\)|unwrap_or_default",
             re.IGNORECASE,
         ),
-        "Tighten rule0 guard Diff BroadExcept / silent return-None fallback checks",
+        "Tighten rule0 guard Diff BroadExcept / silent return-None & Rust `let _ =` / clippy::let_underscore_must_use",
     ),
     (
         "contract_schema_drift",
@@ -159,6 +178,28 @@ GRADUATION_TAXONOMY: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
         ),
         "rule0 test-audit static anti-pattern and mutation-sensitivity checks",
     ),
+    (
+        "rust_safety_idioms",
+        "Rust safety / let _ = / unwrap / panic / unsafe / cast / clippy",
+        re.compile(
+            r"\blet\s+_\s*=|\.ok\(\)|\.unwrap(?:_or(?:_default|_else)?)?\(|\.expect\(|"
+            r"\bpanic!\b|\bunsafe\b|clippy::|\bas\s+(?:u8|u16|u32|u64|usize|i8|i16|i32|i64|isize|f32)\b|"
+            r"narrowing cast|truncating cast|mutex[^\n]{0,30}poison|cargo_target_dir|\bbuild\.rs\b|"
+            r"stale[^\n]{0,25}release[^\n]{0,20}binary",
+            re.IGNORECASE,
+        ),
+        "cargo clippy (-D clippy::unwrap_used -D clippy::let_underscore_must_use -D clippy::cast_possible_truncation) + rule0 guard Rust src/bin/ coverage",
+    ),
+)
+
+_RUST_LANG_RE = re.compile(
+    r"\.rs\b|\b(?:rust|cargo|clippy|rustc|tokio|serde|crates?\.io|cargo_target_dir)\b|"
+    r"\blet\s+_\s*=|\.unwrap(?:_or(?:_default|_else)?)?\(|\.expect\(|\bpanic!\b|\bunsafe\b",
+    re.IGNORECASE,
+)
+_PYTHON_LANG_RE = re.compile(
+    r"\.py\b|\b(?:python|pytest|ruff|pydantic|mypy|pyright|venv|pyproject\.toml)\b",
+    re.IGNORECASE,
 )
 
 _TAXONOMY_BY_ID: dict[str, tuple[str, str]] = {
@@ -169,6 +210,10 @@ _TAXONOMY_BY_ID: dict[str, tuple[str, str]] = {
 def ensure_graduation_tables(conn: sqlite3.Connection) -> None:
     """Idempotently create `session_s3_graduation_state` and `session_s3_findings` tables."""
     conn.executescript(GRADUATION_TABLES_SQL)
+    existing = {str(r[1]) for r in conn.execute("PRAGMA table_info(session_s3_findings)").fetchall()}
+    if "lang" not in existing:
+        conn.execute("ALTER TABLE session_s3_findings ADD COLUMN lang TEXT NOT NULL DEFAULT 'unknown'")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_session_s3_findings_lang ON session_s3_findings(lang, started_at_utc)")
 
 
 def _default_brain_dir() -> Path:
@@ -190,8 +235,60 @@ def _resolve_transcript_path(
     return None
 
 
-def extract_s3_findings_from_transcript(transcript_path: Path) -> dict[str, tuple[int, str]]:
-    """Extract `{category_id: (line_count, sample_line)}` from the tail of an audit transcript."""
+def _decode_message_blob(raw: str) -> str:
+    """Unwrap JSON-string-encoded `send_message` payloads and unescape literal `\\n` sequences."""
+    text = raw
+    stripped = text.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        try:
+            decoded = json.loads(stripped)
+        except json.JSONDecodeError:  # rule0-ok: fall back to raw text when not a valid JSON string literal
+            decoded = None
+        if isinstance(decoded, str):
+            text = decoded
+    if "\\n" in text and "\n" not in text:
+        text = text.replace("\\n", "\n")
+    return text
+
+
+def _is_clean_report_blob(blob: str) -> bool:
+    """Return True when a report's opening header declares a CLEAN/PASS/GO re-verification with no blocking verdict."""
+    head = blob[:_CLEAN_REPORT_HEADER_SCAN_CHARS]
+    return bool(_CLEAN_REPORT_HEADER_RE.search(head)) and not bool(_BLOCKING_VERDICT_RE.search(head))
+
+
+def _classify_line_lang(line: str, blob_has_rust: bool = False, blob_has_py: bool = False) -> str:
+    has_rs = bool(_RUST_LANG_RE.search(line))
+    has_py = bool(_PYTHON_LANG_RE.search(line))
+    if has_rs and has_py:
+        return "mixed"
+    if has_rs:
+        return "rust"
+    if has_py:
+        return "python"
+    if blob_has_rust and not blob_has_py:
+        return "rust"
+    if blob_has_py and not blob_has_rust:
+        return "python"
+    if blob_has_rust and blob_has_py:
+        return "mixed"
+    return "unknown"
+
+
+def _merge_langs(langs: set[str]) -> str:
+    if not langs:
+        return "unknown"
+    if "mixed" in langs or ("rust" in langs and "python" in langs):
+        return "mixed"
+    if "rust" in langs:
+        return "rust"
+    if "python" in langs:
+        return "python"
+    return "unknown"
+
+
+def extract_s3_findings_from_transcript(transcript_path: Path) -> dict[str, tuple[int, str, str]]:
+    """Extract `{category_id: (line_count, sample_line, lang)}` from the tail of an audit transcript."""
     try:
         lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -209,7 +306,9 @@ def extract_s3_findings_from_transcript(transcript_path: Path) -> dict[str, tupl
             continue
         content = ev.get("content")
         if isinstance(content, str) and content:
-            text_blobs.append(content)
+            decoded_c = _decode_message_blob(content)
+            if not _is_clean_report_blob(decoded_c):
+                text_blobs.append(decoded_c)
         tool_calls = ev.get("tool_calls")
         if isinstance(tool_calls, list):
             for tc in tool_calls:
@@ -219,24 +318,35 @@ def extract_s3_findings_from_transcript(transcript_path: Path) -> dict[str, tupl
                 if isinstance(args, dict):
                     msg = args.get("Message")
                     if isinstance(msg, str) and msg:
-                        text_blobs.append(msg)
+                        decoded_m = _decode_message_blob(msg)
+                        if not _is_clean_report_blob(decoded_m):
+                            text_blobs.append(decoded_m)
     if not text_blobs:
         return {}
 
     counts: Counter[str] = Counter()
     samples: dict[str, str] = {}
-    for ln in "\n".join(text_blobs).splitlines():
-        s = ln.strip()
-        if len(s) <= _MIN_FINDING_LINE_LEN:
-            continue
-        if not _FINDING_SEVERITY_RE.search(s) or _ZERO_FINDING_LINE_RE.search(s):
-            continue
-        for cat_id, _label, rx, _target in GRADUATION_TAXONOMY:
-            if rx.search(s):
-                counts[cat_id] += 1
-                if cat_id not in samples:
-                    samples[cat_id] = s[:_MAX_SAMPLE_LEN]
-    return {cat_id: (cnt, samples[cat_id]) for cat_id, cnt in counts.items()}
+    cat_langs: dict[str, set[str]] = defaultdict(set)
+    for blob in text_blobs:
+        blob_has_rs = bool(_RUST_LANG_RE.search(blob))
+        blob_has_py = bool(_PYTHON_LANG_RE.search(blob))
+        for ln in blob.splitlines():
+            s = ln.strip()
+            if len(s) <= _MIN_FINDING_LINE_LEN:
+                continue
+            if not _FINDING_SEVERITY_RE.search(s) or _ZERO_FINDING_LINE_RE.search(s):
+                continue
+            line_lang = _classify_line_lang(s, blob_has_rust=blob_has_rs, blob_has_py=blob_has_py)
+            for cat_id, _label, rx, _target in GRADUATION_TAXONOMY:
+                if rx.search(s):
+                    counts[cat_id] += 1
+                    cat_langs[cat_id].add("rust" if cat_id == "rust_safety_idioms" else line_lang)
+                    if cat_id not in samples:
+                        samples[cat_id] = s[:_MAX_SAMPLE_LEN]
+    return {
+        cat_id: (cnt, samples[cat_id], _merge_langs(cat_langs[cat_id]))
+        for cat_id, cnt in counts.items()
+    }
 
 
 def sync_graduation_findings(
@@ -306,13 +416,13 @@ def sync_graduation_findings(
                 sessions_with_findings += 1
 
             conn.execute("DELETE FROM session_s3_findings WHERE conversation_id = ?", (cid,))
-            for cat_id, (line_count, sample) in extracted.items():
+            for cat_id, (line_count, sample, lang) in extracted.items():
                 conn.execute(
                     """
                     INSERT INTO session_s3_findings (
                         conversation_id, category_id, repo_alias, started_at_utc,
-                        finding_lines, sample_finding, taxonomy_version
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        finding_lines, sample_finding, taxonomy_version, lang
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cid,
@@ -322,6 +432,7 @@ def sync_graduation_findings(
                         int(line_count),
                         sample,
                         GRADUATION_TAXONOMY_VERSION,
+                        lang,
                     ),
                 )
             conn.execute(
@@ -349,29 +460,71 @@ def sync_graduation_findings(
     }
 
 
+def _normalize_since_cutoff(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    s = raw.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return f"{s}T00:00:00Z"
+    return s
+
+
+def _normalize_excluded_categories(raw: Sequence[str] | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        for part in str(item).split(","):
+            cat = part.strip()
+            if cat and cat not in seen:
+                seen.add(cat)
+                out.append(cat)
+    return out
+
+
 def build_graduation_report(
     conn: sqlite3.Connection,
     *,
     days: int | None = None,
+    since: str | None = None,
     repo: str | None = None,
+    lang: str | None = None,
+    exclude_categories: Sequence[str] | None = None,
     sync_stats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Query indexed `session_s3_findings` and return ranked S3->S1 graduation candidates."""
     ensure_graduation_tables(conn)
+    since_iso = _normalize_since_cutoff(since)
+    excluded = _normalize_excluded_categories(exclude_categories)
+    lang_norm = lang.strip().lower() if lang and lang.strip() else None
     clauses = ["taxonomy_version = ?"]
     params: list[Any] = [GRADUATION_TAXONOMY_VERSION]
     if days is not None and days > 0:
         clauses.append("started_at_utc >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)")
         params.append(f"-{int(days)} days")
+    if since_iso is not None:
+        clauses.append("started_at_utc >= ?")
+        params.append(since_iso)
     if repo and repo.strip():
         clauses.append("repo_alias = ?")
         params.append(repo.strip())
+    if lang_norm in ("rust", "python"):
+        clauses.append("lang IN (?, 'mixed')")
+        params.append(lang_norm)
+    elif lang_norm is not None:
+        clauses.append("lang = ?")
+        params.append(lang_norm)
+    if excluded:
+        placeholders = ", ".join("?" for _ in excluded)
+        clauses.append(f"category_id NOT IN ({placeholders})")
+        params.extend(excluded)
     where_sql = " AND ".join(clauses)
 
     rows = conn.execute(
         f"""
         SELECT conversation_id, category_id, COALESCE(repo_alias, 'unknown') AS repo_alias,
-               finding_lines, sample_finding
+               finding_lines, sample_finding, COALESCE(lang, 'unknown') AS lang
         FROM session_s3_findings
         WHERE {where_sql}
         ORDER BY started_at_utc DESC
@@ -383,16 +536,19 @@ def build_graduation_report(
     cat_sessions: dict[str, set[str]] = defaultdict(set)
     cat_lines: Counter[str] = Counter()
     cat_repos: dict[str, Counter[str]] = defaultdict(Counter)
+    cat_langs: dict[str, Counter[str]] = defaultdict(Counter)
     cat_sample: dict[str, str] = {}
 
-    for cid, cat_id, repo_alias, line_cnt, sample in rows:
+    for cid, cat_id, repo_alias, line_cnt, sample, row_lang in rows:
         cid_s = str(cid)
         cat_s = str(cat_id)
         repo_s = str(repo_alias)
+        lang_s = str(row_lang or "unknown")
         distinct_sessions.add(cid_s)
         cat_sessions[cat_s].add(cid_s)
         cat_lines[cat_s] += int(line_cnt or 0)
         cat_repos[cat_s][repo_s] += 1
+        cat_langs[cat_s][lang_s] += 1
         if cat_s not in cat_sample and sample:
             cat_sample[cat_s] = str(sample)
 
@@ -406,6 +562,7 @@ def build_graduation_report(
                 "sessions": len(cat_sessions[cat_id]),
                 "finding_lines": int(cat_lines[cat_id]),
                 "by_repo": dict(cat_repos[cat_id].most_common()),
+                "by_lang": dict(cat_langs[cat_id].most_common()),
                 "cli_target": cli_target,
                 "sample_finding": cat_sample.get(cat_id, ""),
             }
@@ -425,6 +582,9 @@ def build_graduation_report(
         if days is not None and days > 0:
             sb_clauses.append("started_at_utc >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)")
             sb_params.append(f"-{int(days)} days")
+        if since_iso is not None:
+            sb_clauses.append("started_at_utc >= ?")
+            sb_params.append(since_iso)
         if repo and repo.strip():
             sb_clauses.append("repo_alias = ?")
             sb_params.append(repo.strip())
@@ -470,7 +630,10 @@ def build_graduation_report(
     return {
         "taxonomy_version": GRADUATION_TAXONOMY_VERSION,
         "window_days": days,
+        "since_filter": since_iso,
         "repo_filter": repo.strip() if repo and repo.strip() else None,
+        "lang_filter": lang_norm,
+        "excluded_categories": excluded,
         "sync": sync_stats,
         "totals": {
             "sessions_with_findings": len(distinct_sessions),
@@ -484,8 +647,15 @@ def build_graduation_report(
 
 def _print_report_table(report: dict[str, Any]) -> None:
     window = f"last {report['window_days']}d" if report.get("window_days") else "all-time"
+    since_part = f" | since={report['since_filter']}" if report.get("since_filter") else ""
     repo_part = f" | repo={report['repo_filter']}" if report.get("repo_filter") else ""
-    print(f"S3 Graduation Audit ({window}{repo_part}) — taxonomy v{report['taxonomy_version']}")
+    lang_part = f" | lang={report['lang_filter']}" if report.get("lang_filter") else ""
+    excl = report.get("excluded_categories") or []
+    excl_part = f" | excluded={','.join(excl)}" if excl else ""
+    print(
+        f"S3 Graduation Audit ({window}{since_part}{repo_part}{lang_part}{excl_part}) "
+        f"— taxonomy v{report['taxonomy_version']}"
+    )
     sync = report.get("sync")
     if isinstance(sync, dict):
         print(
@@ -526,7 +696,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Incremental SQLite S3 cold-audit finding cluster report for S3->S1 CLI graduation.",
     )
     parser.add_argument("--days", type=int, default=None, help="Rolling window in days (default: all-time)")
+    parser.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        help="Optional UTC cutoff date/timestamp (YYYY-MM-DD or ISO-8601) to exclude pre-graduation history",
+    )
     parser.add_argument("--repo", type=str, default=None, help="Optional repo_alias filter")
+    parser.add_argument(
+        "--lang",
+        type=str,
+        default=None,
+        choices=["rust", "python", "mixed", "unknown"],
+        help="Optional language filter (rust, python, mixed, unknown)",
+    )
+    parser.add_argument(
+        "--exclude-category",
+        action="append",
+        default=None,
+        help="Category ID to exclude (repeatable or comma-separated, e.g. already-graduated checks)",
+    )
     parser.add_argument("--db-path", type=Path, default=None, help="Override subagent_stats.sqlite path")
     parser.add_argument("--repo-root", type=Path, default=None, help="Repo root for DB path resolution")
     parser.add_argument("--brain-dir", type=Path, default=None, help="Override Antigravity brain directory")
@@ -545,7 +734,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         sync_stats = None
         if not args.no_sync:
             sync_stats = sync_graduation_findings(conn, brain_dir=args.brain_dir, force=args.force)
-        report = build_graduation_report(conn, days=args.days, repo=args.repo, sync_stats=sync_stats)
+        report = build_graduation_report(
+            conn,
+            days=args.days,
+            since=args.since,
+            repo=args.repo,
+            lang=args.lang,
+            exclude_categories=args.exclude_category,
+            sync_stats=sync_stats,
+        )
     finally:
         conn.close()
 
