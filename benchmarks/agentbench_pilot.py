@@ -1204,6 +1204,16 @@ def join_shell_commands(
     return " && ".join(f"{{\n{cmd}\n}}" for cmd in cleaned)
 
 
+def wrap_container_timeout(cmd: str, timeout_s: float) -> str:
+    """Wrap `cmd` with inside-container `timeout -k 10` so timed-out execs never orphan processes."""
+    limit = max(1, int(timeout_s))
+    return (
+        f"if command -v timeout >/dev/null 2>&1; "
+        f"then timeout -k 10 {limit} bash -lc {shlex.quote(cmd)}; "
+        f"else {cmd}; fi"
+    )
+
+
 def _docker_error_result(
     instance_id: str,
     error: str,
@@ -1259,6 +1269,7 @@ def _grade_single_patch_in_container(
     env_path_prefix: str | None,
     reset_before_apply: bool,
     timeout_s: float,
+    force_empty_repo_baseline: bool = False,
 ) -> dict[str, Any]:
     patch_applied = False
     try:
@@ -1302,7 +1313,18 @@ def _grade_single_patch_in_container(
 
         repo_test_after: dict[str, Any] = {}
         repo_test_returncode: int | None = None
-        effective_run_repo_test = bool(run_repo_test and norm_task["repo_test_commands"])
+        has_repo_baseline = bool(norm_task["repo_test_after_pr_patch"])
+        repo_test_skipped_empty = bool(
+            run_repo_test
+            and norm_task["repo_test_commands"]
+            and not has_repo_baseline
+            and not force_empty_repo_baseline
+        )
+        effective_run_repo_test = bool(
+            run_repo_test
+            and norm_task["repo_test_commands"]
+            and (has_repo_baseline or force_empty_repo_baseline)
+        )
         if effective_run_repo_test:
             _docker_exec(
                 docker_bin,
@@ -1311,11 +1333,20 @@ def _grade_single_patch_in_container(
                 stdin_text=norm_task["repo_test_runner"],
                 timeout_s=30.0,
             )
-            repo_cmd = join_shell_commands(
-                norm_task["repo_test_commands"],
-                env_path_prefix=env_path_prefix,
+            repo_cmd = wrap_container_timeout(
+                join_shell_commands(
+                    norm_task["repo_test_commands"],
+                    env_path_prefix=env_path_prefix,
+                ),
+                timeout_s,
             )
-            repo_proc = _docker_exec(docker_bin, container_id, repo_cmd, timeout_s=timeout_s)
+            repo_proc = _docker_exec(docker_bin, container_id, repo_cmd, timeout_s=timeout_s + 20.0)
+            if repo_proc.returncode in (124, 137):
+                return _docker_error_result(
+                    norm_task["instance_id"],
+                    "timeout_exceeded",
+                    patch_applied=patch_applied,
+                )
             repo_test_returncode = repo_proc.returncode
             repo_test_after = _read_docker_json_dict(docker_bin, container_id, "test_results.json")
 
@@ -1340,7 +1371,18 @@ def _grade_single_patch_in_container(
             env_path_prefix=env_path_prefix,
         )
         if inst_cmd:
-            _docker_exec(docker_bin, container_id, inst_cmd, timeout_s=timeout_s)
+            inst_proc = _docker_exec(
+                docker_bin,
+                container_id,
+                wrap_container_timeout(inst_cmd, timeout_s),
+                timeout_s=timeout_s + 20.0,
+            )
+            if inst_proc.returncode in (124, 137):
+                return _docker_error_result(
+                    norm_task["instance_id"],
+                    "timeout_exceeded",
+                    patch_applied=patch_applied,
+                )
 
         instance_results = _read_docker_json_dict(docker_bin, container_id, "pr_test_results.json")
         scored = score_agentbench_test_results(
@@ -1350,12 +1392,15 @@ def _grade_single_patch_in_container(
             run_repo_test=effective_run_repo_test,
             repo_test_returncode=repo_test_returncode,
         )
-        return {
+        out: dict[str, Any] = {
             "instance_id": norm_task["instance_id"],
             "docker_ok": True,
             "patch_applied": True,
             **scored,
         }
+        if repo_test_skipped_empty:
+            out["repo_test_skipped_empty_baseline"] = True
+        return out
     except subprocess.TimeoutExpired:
         return _docker_error_result(
             norm_task["instance_id"],
@@ -1374,6 +1419,7 @@ def evaluate_patches_in_warm_docker(
     setup_override: Sequence[str] | None = None,
     env_path_prefix: str | None = None,
     timeout_s: float = 1800.0,
+    force_empty_repo_baseline: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Install task dependencies once in one warm Docker container and grade all arms cleanly."""
     norm_task = normalize_agentbench_row(task)
@@ -1425,14 +1471,20 @@ def evaluate_patches_in_warm_docker(
             ],
             env_path_prefix=env_path_prefix,
         )
+        setup_limit = min(timeout_s, 900.0)
         try:
             proc = _docker_exec(
                 docker_bin,
                 container_id,
-                setup_script,
-                timeout_s=min(timeout_s, 900.0),
+                wrap_container_timeout(setup_script, setup_limit),
+                timeout_s=setup_limit + 20.0,
             )
         except subprocess.TimeoutExpired:
+            return {
+                arm: _docker_error_result(norm_task["instance_id"], "timeout_exceeded")
+                for arm in patches_by_arm
+            }
+        if proc.returncode in (124, 137):
             return {
                 arm: _docker_error_result(norm_task["instance_id"], "timeout_exceeded")
                 for arm in patches_by_arm
@@ -1456,6 +1508,7 @@ def evaluate_patches_in_warm_docker(
                 env_path_prefix=env_path_prefix,
                 reset_before_apply=(idx > 0),
                 timeout_s=timeout_s,
+                force_empty_repo_baseline=force_empty_repo_baseline,
             )
             out[arm] = arm_result
             if str(arm_result.get("error") or "").startswith("container_reset_failed:"):
@@ -1487,6 +1540,7 @@ def evaluate_patch_in_docker(
     setup_override: Sequence[str] | None = None,
     env_path_prefix: str | None = None,
     timeout_s: float = 1800.0,
+    force_empty_repo_baseline: bool = False,
 ) -> dict[str, Any]:
     """Replay ETH Zurich AGENTbench grading inside the task's Docker image."""
     results = evaluate_patches_in_warm_docker(
@@ -1498,6 +1552,7 @@ def evaluate_patch_in_docker(
         setup_override=setup_override,
         env_path_prefix=env_path_prefix,
         timeout_s=timeout_s,
+        force_empty_repo_baseline=force_empty_repo_baseline,
     )
     return results["single"]
 
