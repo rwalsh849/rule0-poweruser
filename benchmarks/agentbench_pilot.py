@@ -28,14 +28,21 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+if __package__ in (None, ""):
+    _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    if _THIS_ROOT not in sys.path:
+        sys.path.insert(0, _THIS_ROOT)
+
 from benchmarks.eval_effort_analyze import compute_pr_auc, compute_roc_auc
 from benchmarks.sdid_ablation import (
     AblationIsolationError,
+    _git_env_clean,
     _mean_or_none,
     _run_git_checked,
     exact_mcnemar_p_value,
@@ -472,9 +479,21 @@ def strip_agents_context_in_dir(repo_dir: Path) -> dict[str, Any]:
 
 
 def _add_git_local_exclude(sandbox_dir: Path, pattern: str) -> None:
-    exclude_path = sandbox_dir / ".git" / "info" / "exclude"
-    if not exclude_path.parent.is_dir():
+    proc = subprocess.run(
+        ["git", "-C", str(sandbox_dir), "rev-parse", "--git-path", "info/exclude"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_git_env_clean(),
+        timeout=15.0,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
         return
+    raw_path = Path(proc.stdout.strip())
+    exclude_path = raw_path if raw_path.is_absolute() else (sandbox_dir / raw_path)
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
     existing = (
         exclude_path.read_text(encoding="utf-8", errors="replace")
         if exclude_path.is_file()
@@ -623,7 +642,10 @@ def verify_pilot_arm_isolation(
                 )
 
     for rel in held_out_test_files:
-        clean_rel = str(rel).lstrip("./")
+        clean_rel = str(rel).strip()
+        while clean_rel.startswith("./"):
+            clean_rel = clean_rel.removeprefix("./")
+        clean_rel = clean_rel.lstrip("/")
         if clean_rel and (sandbox_dir / clean_rel).exists():
             violations.append(
                 f"[HeldOutTestLeak] Sandbox contains held-out test file {clean_rel}"
@@ -686,13 +708,14 @@ def prepare_pilot_sandbox(
 
     _run_git_checked(
         base_repo_dir,
+        "-c",
+        f"core.hooksPath={os.devnull}",
         "worktree",
         "add",
         "--detach",
         str(sandbox_dir),
         base_sha,
     )
-    _run_git_checked(sandbox_dir, "config", "core.hooksPath", os.devnull)
 
     stripped_info: dict[str, Any] = {"removed": [], "removed_count": 0}
     if norm_arm in AGENTBENCH_CONTEXT_STRIPPED_ARMS:
@@ -1001,6 +1024,8 @@ def audit_patch_posthoc(
         wt_dir = tmp_path / "wt"
         _run_git_checked(
             base_repo_dir,
+            "-c",
+            f"core.hooksPath={os.devnull}",
             "worktree",
             "add",
             "--detach",
@@ -1065,24 +1090,36 @@ def score_agentbench_test_results(
     instance_test_results: Mapping[str, Any],
     *,
     run_repo_test: bool = True,
+    repo_test_returncode: int | None = None,
 ) -> dict[str, Any]:
     """Score ETH Zurich AGENTbench repo-regression and instance fail-to-pass outcomes.
 
     Mirrors `eth-sri/agentbench` `AgentbenchInstance.solve()` `k[-50:]` key truncation
     for pass-to-pass regression detection, while failing closed when `instance_test_results`
-    is empty.
+    is empty or when baseline repo tests are expected but `repo_test_after` is empty/missing.
     """
     regressed_tests: list[str] = []
+    repo_test_error: str | None = None
     if run_repo_test:
+        baseline = repo_test_after_pr_patch or {}
         truncated_after = {
             str(k)[-50:]: bool(v) for k, v in (repo_test_after or {}).items()
         }
-        for test_name, passed_before in (repo_test_after_pr_patch or {}).items():
-            if bool(passed_before):
-                passed_after = truncated_after.get(str(test_name)[-50:], True)
-                if not passed_after:
-                    regressed_tests.append(str(test_name))
-        repo_test_passed = len(regressed_tests) == 0
+        if baseline and not truncated_after:
+            repo_test_passed = False
+            if repo_test_returncode is not None and repo_test_returncode != 0:
+                repo_test_error = (
+                    f"repo_test_cmd_failed_without_results (exit={repo_test_returncode})"
+                )
+            else:
+                repo_test_error = "missing_or_empty_repo_test_results"
+        else:
+            for test_name, passed_before in baseline.items():
+                if bool(passed_before):
+                    passed_after = truncated_after.get(str(test_name)[-50:], True)
+                    if not passed_after:
+                        regressed_tests.append(str(test_name))
+            repo_test_passed = len(regressed_tests) == 0
     else:
         repo_test_passed = True
 
@@ -1092,7 +1129,7 @@ def score_agentbench_test_results(
         total_instance_tests > 0 and passed_instance_tests == total_instance_tests
     )
     resolved = bool(instance_test_passed and repo_test_passed)
-    return {
+    result: dict[str, Any] = {
         "resolved": resolved,
         "instance_test_passed": instance_test_passed,
         "instance_tests_total": total_instance_tests,
@@ -1101,6 +1138,9 @@ def score_agentbench_test_results(
         "repo_regressions": sorted(regressed_tests),
         "repo_regression_count": len(regressed_tests),
     }
+    if repo_test_error is not None:
+        result["repo_test_error"] = repo_test_error
+    return result
 
 
 def _docker_exec(
@@ -1148,11 +1188,40 @@ def join_shell_commands(
     *,
     env_path_prefix: str | None = None,
 ) -> str:
-    """Join multi-step shell commands into one script so `source .venv/bin/activate` persists."""
+    """Join multi-step shell commands into one script so `source .venv/bin/activate` persists.
+
+    Quotes `env_path_prefix` via `shlex.quote` and groups each step in `{ ... }` with
+    newlines so trailing `# comments` cannot swallow subsequent commands while keeping
+    current-shell state (`export`, `source`) and `&&` short-circuit semantics.
+    """
     cleaned = [str(c).strip() for c in commands if str(c).strip()]
     if env_path_prefix:
-        cleaned.insert(0, f'export PATH="{env_path_prefix}:$PATH"')
-    return " && ".join(cleaned)
+        cleaned.insert(0, f'export PATH={shlex.quote(env_path_prefix)}:"$PATH"')
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return cleaned[0]
+    return " && ".join(f"{{\n{cmd}\n}}" for cmd in cleaned)
+
+
+def _docker_error_result(
+    instance_id: str,
+    error: str,
+    *,
+    patch_applied: bool | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "instance_id": instance_id,
+        "docker_ok": False,
+        "error": error,
+        "resolved": False,
+        "instance_test_passed": False,
+        "repo_test_passed": False,
+        "repo_regression_count": 0,
+    }
+    if patch_applied is not None:
+        out["patch_applied"] = patch_applied
+    return out
 
 
 def _docker_start_container(
@@ -1161,8 +1230,11 @@ def _docker_start_container(
     *,
     platform: str | None,
     sleep_seconds: int,
+    container_name: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [docker_bin, "run", "-d", "--rm"]
+    if container_name:
+        cmd.extend(["--name", container_name])
     if platform:
         cmd.extend(["--platform", platform])
     cmd.extend([image, "sleep", str(sleep_seconds)])
@@ -1188,87 +1260,108 @@ def _grade_single_patch_in_container(
     reset_before_apply: bool,
     timeout_s: float,
 ) -> dict[str, Any]:
-    if reset_before_apply:
-        reset_cmd = join_shell_commands(
-            [
-                f"git checkout -q {shlex.quote(norm_task['base_sha'])}",
-                "git reset -q --hard",
-                "git clean -q -fd -e .venv",
-            ]
+    patch_applied = False
+    try:
+        if reset_before_apply:
+            base_sha_q = shlex.quote(norm_task["base_sha"])
+            reset_cmd = join_shell_commands(
+                [
+                    f"git reset -q --hard {base_sha_q}",
+                    "git clean -fdx -q -e .venv",
+                    f"git checkout -f -q {base_sha_q}",
+                ]
+            )
+            reset_proc = _docker_exec(docker_bin, container_id, reset_cmd, timeout_s=60.0)
+            if reset_proc.returncode != 0:
+                err_detail = (reset_proc.stderr or reset_proc.stdout).strip()
+                return _docker_error_result(
+                    norm_task["instance_id"],
+                    f"container_reset_failed: {err_detail or f'exit={reset_proc.returncode}'}",
+                    patch_applied=False,
+                )
+
+        apply_proc = _docker_exec(
+            docker_bin,
+            container_id,
+            "git apply --whitespace=nowarn -",
+            stdin_text=patch_diff,
+            timeout_s=60.0,
         )
-        _docker_exec(docker_bin, container_id, reset_cmd, timeout_s=60.0)
+        if apply_proc.returncode != 0:
+            return {
+                "instance_id": norm_task["instance_id"],
+                "docker_ok": True,
+                "patch_applied": False,
+                "error": (apply_proc.stderr or apply_proc.stdout).strip(),
+                "resolved": False,
+                "instance_test_passed": False,
+                "repo_test_passed": False,
+                "repo_regression_count": 0,
+            }
+        patch_applied = True
 
-    apply_proc = _docker_exec(
-        docker_bin,
-        container_id,
-        "git apply --whitespace=nowarn -",
-        stdin_text=patch_diff,
-        timeout_s=60.0,
-    )
-    if apply_proc.returncode != 0:
-        return {
-            "instance_id": norm_task["instance_id"],
-            "docker_ok": True,
-            "patch_applied": False,
-            "error": (apply_proc.stderr or apply_proc.stdout).strip(),
-            "resolved": False,
-            "instance_test_passed": False,
-            "repo_test_passed": False,
-            "repo_regression_count": 0,
-        }
+        repo_test_after: dict[str, Any] = {}
+        repo_test_returncode: int | None = None
+        effective_run_repo_test = bool(run_repo_test and norm_task["repo_test_commands"])
+        if effective_run_repo_test:
+            _docker_exec(
+                docker_bin,
+                container_id,
+                "cat > run_tests.py && rm -f test_results.json",
+                stdin_text=norm_task["repo_test_runner"],
+                timeout_s=30.0,
+            )
+            repo_cmd = join_shell_commands(
+                norm_task["repo_test_commands"],
+                env_path_prefix=env_path_prefix,
+            )
+            repo_proc = _docker_exec(docker_bin, container_id, repo_cmd, timeout_s=timeout_s)
+            repo_test_returncode = repo_proc.returncode
+            repo_test_after = _read_docker_json_dict(docker_bin, container_id, "test_results.json")
 
-    repo_test_after: dict[str, Any] = {}
-    if run_repo_test and norm_task["repo_test_commands"]:
+        for fname, content in zip(
+            norm_task["test_file_names"],
+            norm_task["test_file_contents"],
+            strict=True,
+        ):
+            parent = str(Path(fname).parent)
+            mkdir_cmd = f"mkdir -p {shlex.quote(parent)} && cat > {shlex.quote(fname)}"
+            _docker_exec(docker_bin, container_id, mkdir_cmd, stdin_text=content, timeout_s=30.0)
+
         _docker_exec(
             docker_bin,
             container_id,
-            "cat > run_tests.py && rm -f test_results.json",
-            stdin_text=norm_task["repo_test_runner"],
+            "cat > run_pr_tests.py && rm -f pr_test_results.json",
+            stdin_text=norm_task["test_file_runner"],
             timeout_s=30.0,
         )
-        repo_cmd = join_shell_commands(
-            norm_task["repo_test_commands"],
+        inst_cmd = join_shell_commands(
+            norm_task["test_commands"],
             env_path_prefix=env_path_prefix,
         )
-        _docker_exec(docker_bin, container_id, repo_cmd, timeout_s=timeout_s)
-        repo_test_after = _read_docker_json_dict(docker_bin, container_id, "test_results.json")
+        if inst_cmd:
+            _docker_exec(docker_bin, container_id, inst_cmd, timeout_s=timeout_s)
 
-    for fname, content in zip(
-        norm_task["test_file_names"],
-        norm_task["test_file_contents"],
-        strict=True,
-    ):
-        parent = str(Path(fname).parent)
-        mkdir_cmd = f"mkdir -p {shlex.quote(parent)} && cat > {shlex.quote(fname)}"
-        _docker_exec(docker_bin, container_id, mkdir_cmd, stdin_text=content, timeout_s=30.0)
-
-    _docker_exec(
-        docker_bin,
-        container_id,
-        "cat > run_pr_tests.py && rm -f pr_test_results.json",
-        stdin_text=norm_task["test_file_runner"],
-        timeout_s=30.0,
-    )
-    inst_cmd = join_shell_commands(
-        norm_task["test_commands"],
-        env_path_prefix=env_path_prefix,
-    )
-    if inst_cmd:
-        _docker_exec(docker_bin, container_id, inst_cmd, timeout_s=timeout_s)
-
-    instance_results = _read_docker_json_dict(docker_bin, container_id, "pr_test_results.json")
-    scored = score_agentbench_test_results(
-        norm_task["repo_test_after_pr_patch"],
-        repo_test_after,
-        instance_results,
-        run_repo_test=run_repo_test,
-    )
-    return {
-        "instance_id": norm_task["instance_id"],
-        "docker_ok": True,
-        "patch_applied": True,
-        **scored,
-    }
+        instance_results = _read_docker_json_dict(docker_bin, container_id, "pr_test_results.json")
+        scored = score_agentbench_test_results(
+            norm_task["repo_test_after_pr_patch"],
+            repo_test_after,
+            instance_results,
+            run_repo_test=effective_run_repo_test,
+            repo_test_returncode=repo_test_returncode,
+        )
+        return {
+            "instance_id": norm_task["instance_id"],
+            "docker_ok": True,
+            "patch_applied": True,
+            **scored,
+        }
+    except subprocess.TimeoutExpired:
+        return _docker_error_result(
+            norm_task["instance_id"],
+            "timeout_exceeded",
+            patch_applied=patch_applied,
+        )
 
 
 def evaluate_patches_in_warm_docker(
@@ -1284,66 +1377,77 @@ def evaluate_patches_in_warm_docker(
 ) -> dict[str, dict[str, Any]]:
     """Install task dependencies once in one warm Docker container and grade all arms cleanly."""
     norm_task = normalize_agentbench_row(task)
-    start_proc = _docker_start_container(
-        docker_bin,
-        norm_task["docker_image"],
-        platform=platform,
-        sleep_seconds=int(timeout_s) + 60,
+    sleep_seconds = max(
+        int(timeout_s) + 60,
+        int(timeout_s) * (2 * max(1, len(patches_by_arm)) + 2) + 300,
     )
-    if start_proc.returncode != 0 or not start_proc.stdout.strip():
-        err_msg = (start_proc.stderr or start_proc.stdout).strip() or (
-            f"docker run failed (exit={start_proc.returncode})"
-        )
-        return {
-            arm: {
-                "instance_id": norm_task["instance_id"],
-                "docker_ok": False,
-                "error": err_msg,
-                "resolved": False,
-                "instance_test_passed": False,
-                "repo_test_passed": False,
-                "repo_regression_count": 0,
-            }
-            for arm in patches_by_arm
-        }
-
-    container_id = start_proc.stdout.strip().splitlines()[0].strip()
+    safe_iid = (
+        re.sub(r"[^a-zA-Z0-9_.-]+", "-", norm_task["instance_id"]).strip("-.")[:32]
+        or "task"
+    )
+    container_name = f"r0-ab-{safe_iid}-{uuid.uuid4().hex[:12]}"
+    container_target = container_name
     try:
+        try:
+            start_proc = _docker_start_container(
+                docker_bin,
+                norm_task["docker_image"],
+                platform=platform,
+                sleep_seconds=sleep_seconds,
+                container_name=container_name,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                arm: _docker_error_result(norm_task["instance_id"], "timeout_exceeded")
+                for arm in patches_by_arm
+            }
+        if start_proc.returncode != 0 or not start_proc.stdout.strip():
+            err_msg = (start_proc.stderr or start_proc.stdout).strip() or (
+                f"docker run failed (exit={start_proc.returncode})"
+            )
+            return {
+                arm: _docker_error_result(norm_task["instance_id"], err_msg)
+                for arm in patches_by_arm
+            }
+
+        container_id = start_proc.stdout.strip().splitlines()[0].strip()
+        container_target = container_id or container_name
+
         setup_cmds = (
             list(setup_override) if setup_override is not None else list(norm_task["setup_commands"])
         )
+        base_sha_q = shlex.quote(norm_task["base_sha"])
         setup_script = join_shell_commands(
             [
-                f"git checkout {shlex.quote(norm_task['base_sha'])}",
-                "git reset --hard",
+                f"git reset -q --hard {base_sha_q}",
+                f"git checkout -f -q {base_sha_q}",
                 *setup_cmds,
             ],
             env_path_prefix=env_path_prefix,
         )
-        proc = _docker_exec(
-            docker_bin,
-            container_id,
-            setup_script,
-            timeout_s=min(timeout_s, 900.0),
-        )
+        try:
+            proc = _docker_exec(
+                docker_bin,
+                container_id,
+                setup_script,
+                timeout_s=min(timeout_s, 900.0),
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                arm: _docker_error_result(norm_task["instance_id"], "timeout_exceeded")
+                for arm in patches_by_arm
+            }
         if proc.returncode != 0:
             err_msg = f"Setup failed: {(proc.stderr or proc.stdout).strip()}"
             return {
-                arm: {
-                    "instance_id": norm_task["instance_id"],
-                    "docker_ok": False,
-                    "error": err_msg,
-                    "resolved": False,
-                    "instance_test_passed": False,
-                    "repo_test_passed": False,
-                    "repo_regression_count": 0,
-                }
+                arm: _docker_error_result(norm_task["instance_id"], err_msg)
                 for arm in patches_by_arm
             }
 
         out: dict[str, dict[str, Any]] = {}
-        for idx, (arm, patch_diff) in enumerate(patches_by_arm.items()):
-            out[arm] = _grade_single_patch_in_container(
+        arm_items = list(patches_by_arm.items())
+        for idx, (arm, patch_diff) in enumerate(arm_items):
+            arm_result = _grade_single_patch_in_container(
                 norm_task,
                 patch_diff,
                 docker_bin=docker_bin,
@@ -1353,10 +1457,19 @@ def evaluate_patches_in_warm_docker(
                 reset_before_apply=(idx > 0),
                 timeout_s=timeout_s,
             )
+            out[arm] = arm_result
+            if str(arm_result.get("error") or "").startswith("container_reset_failed:"):
+                for rem_arm, _ in arm_items[idx + 1 :]:
+                    out[rem_arm] = _docker_error_result(
+                        norm_task["instance_id"],
+                        str(arm_result["error"]),
+                        patch_applied=False,
+                    )
+                break
         return out
     finally:
         subprocess.run(
-            [docker_bin, "rm", "-f", container_id],
+            [docker_bin, "rm", "-f", container_target],
             capture_output=True,
             text=True,
             timeout=30.0,
