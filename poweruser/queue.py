@@ -41,6 +41,7 @@ from poweruser._queue_lifecycle import (
     apply_pr_area_labels as _apply_pr_area_labels_impl,
     check_public_repo_issue_claim_author, cleanup_push_issue_labels,
     create_git_worktree,
+    enforce_github_pr_trust,
     extract_closing_issue_numbers as extract_closing_issue_numbers,
     extract_pr_closing_issues as extract_pr_closing_issues,
     filter_public_repo_issues, infer_pr_area_labels as _infer_pr_area_labels_impl,
@@ -48,7 +49,9 @@ from poweruser._queue_lifecycle import (
     load_pr_body_file as load_pr_body_file,
     load_pr_metadata_from_event_file as load_pr_metadata_from_event_file,
     prepare_worktree_plan,
+    register_pr_lifecycle_subparsers,
     resolve_sync_pr_inputs as resolve_sync_pr_inputs,
+    resolve_sync_pr_inputs_and_metadata,
     rollback_git_worktree,
     sync_pr_issue_lifecycle,
 )
@@ -701,6 +704,13 @@ class GitHubTrackerBackend:
             {"body": body},
             self.token,
         )
+
+    def get_pr(self, pr_number: int) -> Dict[str, Any]:
+        pr_num = _parse_github_issue_id(pr_number)
+        pr = self.requester("GET", f"{GITHUB_API_BASE}/repos/{self.repo}/pulls/{pr_num}", None, self.token)
+        if not isinstance(pr, dict):
+            raise WorkQueueError(f"Unexpected GitHub PR payload type for #{pr_num}: {type(pr).__name__}")
+        return pr
 
     def list_pr_files(self, pr_number: int) -> List[str]:
         pr_num = _parse_github_issue_id(pr_number)
@@ -1671,11 +1681,23 @@ def retarget_pr(
     pr_number: int,
     base: str,
     dry_run: bool = False,
+    cfg: Optional[ProjectConfig] = None,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
     requester: GitHubRequester = default_github_request,
     tracker: Optional[IssueTrackerBackend] = None,
 ) -> Dict[str, Any]:
     eff_tracker = _resolve_effective_tracker(repo, token, requester, tracker)
     _ensure_pr_support(eff_tracker, "retarget-pr")
+    enforce_github_pr_trust(
+        eff_tracker,
+        repo=repo,
+        cfg=cfg,
+        context="retarget_pr",
+        pr_number=pr_number,
+        allow_external_prs=allow_external_prs,
+        audit_log_stream=audit_log_stream,
+    )
     return eff_tracker.retarget_pr(pr_number=pr_number, base=base, dry_run=dry_run)
 
 
@@ -1685,11 +1707,23 @@ def promote_pr(
     *,
     pr_number: int,
     validation_summary: str,
+    cfg: Optional[ProjectConfig] = None,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
     requester: GitHubRequester = default_github_request,
     tracker: Optional[IssueTrackerBackend] = None,
 ) -> Dict[str, Any]:
     eff_tracker = _resolve_effective_tracker(repo, token, requester, tracker)
     _ensure_pr_support(eff_tracker, "promote")
+    enforce_github_pr_trust(
+        eff_tracker,
+        repo=repo,
+        cfg=cfg,
+        context="promote_pr",
+        pr_number=pr_number,
+        allow_external_prs=allow_external_prs,
+        audit_log_stream=audit_log_stream,
+    )
     return eff_tracker.promote_pr(pr_number=pr_number, validation_summary=validation_summary)
 
 
@@ -1736,6 +1770,8 @@ def label_pr(
     pr_title: Optional[str] = None,
     pr_body: Optional[str] = None,
     dry_run: bool = False,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
     requester: GitHubRequester = default_github_request,
     tracker: Optional[IssueTrackerBackend] = None,
 ) -> Dict[str, Any]:
@@ -1752,6 +1788,8 @@ def label_pr(
         pr_body=pr_body,
         github_repo=repo if "/" in repo else eff_cfg.github_repo,
         dry_run=dry_run,
+        allow_external_prs=allow_external_prs,
+        audit_log_stream=audit_log_stream,
         infer_from_paths_fn=infer_area_labels_from_paths,
         normalize_areas_fn=normalize_area_labels,
     )
@@ -1906,22 +1944,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--create-pr", action="store_true")
     p_comp.add_argument("--run-ci", action="store_true")
 
-    p_rt = sub.add_parser("retarget-pr")
-    p_rt.add_argument("pr", type=int)
-    p_rt.add_argument("--base", required=True)
-    p_rt.add_argument("--dry-run", action="store_true")
-
-    p_prom = sub.add_parser("promote")
-    p_prom.add_argument("pr", type=int)
-    p_prom.add_argument("--validation-summary", required=True)
-
-    p_lpr = sub.add_parser("label-pr")
-    p_lpr.add_argument("pr", type=int)
-    p_lpr.add_argument("--area", action="append", default=[])
-    p_lpr.add_argument("--files", nargs="*", default=None)
-    p_lpr.add_argument("--pr-title", default=None)
-    p_lpr.add_argument("--pr-body", default=None)
-    p_lpr.add_argument("--dry-run", action="store_true")
+    register_pr_lifecycle_subparsers(sub)
 
     p_mi = sub.add_parser("mark-integrated")
     p_mi.add_argument("issues", nargs="+", type=str)
@@ -1942,39 +1965,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp = sub.add_parser("dispatch-plan")
     p_dp.add_argument("--with-host-resources", action="store_true")
 
-    p_sync_pr = sub.add_parser("sync-pr-issues")
-    p_sync_pr.add_argument(
-        "--pr-title",
-        default=None,
-        help="PR title (overrides --github-event-path, PR_TITLE env var, and GITHUB_EVENT_PATH)",
-    )
-    p_sync_pr.add_argument(
-        "--pr-body",
-        default=None,
-        help="PR body (overrides --github-event-path, PR_BODY env var, and GITHUB_EVENT_PATH)",
-    )
-    p_sync_pr.add_argument(
-        "--pr-body-file",
-        default=None,
-        help="Path to a UTF-8 file containing the PR body (avoids Linux MAX_ARG_STRLEN / E2BIG)",
-    )
-    p_sync_pr.add_argument(
-        "--github-event-path",
-        "--event-path",
-        dest="github_event_path",
-        default=None,
-        help=(
-            "Path to GitHub Actions webhook event JSON (reads pull_request.title and pull_request.body; "
-            "explicit flag overrides PR_TITLE/PR_BODY env vars; auto-read from GITHUB_EVENT_PATH when "
-            "--pr-body, --pr-body-file, and PR_BODY are unset)"
-        ),
-    )
-    p_sync_pr.add_argument("--pr-open-label", default="pr-open:local")
-    p_sync_pr.add_argument("--remote-pr-open-label", default="pr-open:remote")
-
-    p_clean_push = sub.add_parser("cleanup-merged-issues")
-    p_clean_push.add_argument("--before-sha", default=None, help="Previous default-branch SHA (defaults to BEFORE_SHA env var)")
-    p_clean_push.add_argument("--head-sha", default=None, help="New default-branch SHA (defaults to HEAD_SHA env var)")
     from poweruser._queue_watch import register_watch_subparsers
 
     register_watch_subparsers(sub)
@@ -2100,21 +2090,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 tracker=tracker,
             )
         elif args.command == "retarget-pr":
-            out = retarget_pr(target, "", pr_number=args.pr, base=args.base, dry_run=args.dry_run, tracker=tracker)
+            out = retarget_pr(
+                target, "", pr_number=args.pr, base=args.base, dry_run=args.dry_run,
+                cfg=cfg, allow_external_prs=args.allow_external_pr, tracker=tracker,
+            )
         elif args.command == "promote":
-            out = promote_pr(target, "", pr_number=args.pr, validation_summary=args.validation_summary, tracker=tracker)
+            out = promote_pr(
+                target, "", pr_number=args.pr, validation_summary=args.validation_summary,
+                cfg=cfg, allow_external_prs=args.allow_external_pr, tracker=tracker,
+            )
         elif args.command == "label-pr":
             out = label_pr(
-                target,
-                cfg,
-                "",
-                pr_number=args.pr,
-                files=args.files,
-                areas=args.area,
-                pr_title=args.pr_title,
-                pr_body=args.pr_body,
-                dry_run=args.dry_run,
-                tracker=tracker,
+                target, cfg, "", pr_number=args.pr, files=args.files, areas=args.area,
+                pr_title=args.pr_title, pr_body=args.pr_body, dry_run=args.dry_run,
+                allow_external_prs=args.allow_external_pr, tracker=tracker,
             )
         elif args.command == "mark-integrated":
             out = mark_integrated(
@@ -2157,11 +2146,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 **({"host_resources": probe_host_resources()} if args.with_host_resources else {}),
             }
         elif args.command == "sync-pr-issues":
-            pr_title, pr_body = resolve_sync_pr_inputs(
+            pr_title, pr_body, pr_meta = resolve_sync_pr_inputs_and_metadata(
                 pr_title=args.pr_title,
                 pr_body=args.pr_body,
                 pr_body_file=args.pr_body_file,
                 github_event_path=args.github_event_path,
+                load_event_metadata_if_present=(
+                    getattr(tracker, "backend_name", "") == "github" and args.pr is None
+                ),
             )
             out = sync_pr_issue_lifecycle(
                 tracker,
@@ -2170,6 +2162,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 github_repo=target if "/" in target else cfg.github_repo,
                 pr_open_label=args.pr_open_label,
                 remote_pr_open_label=args.remote_pr_open_label,
+                cfg=cfg,
+                pr_metadata=pr_meta,
+                pr_number=args.pr,
+                allow_external_prs=args.allow_external_pr,
             )
         elif args.command == "cleanup-merged-issues":
             before_sha = args.before_sha if args.before_sha is not None else os.environ.get("BEFORE_SHA", "")

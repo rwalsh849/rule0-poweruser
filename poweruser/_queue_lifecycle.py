@@ -7,6 +7,7 @@ Owned by `queue_tracker` (`rule0/_queue_*.py`). Depends strictly on `rule0.confi
 
 from __future__ import annotations
 
+import argparse
 from contextlib import suppress
 import errno
 import json
@@ -24,6 +25,14 @@ from poweruser._queue_spec_first import (
     resolve_origin_default_ref,
 )
 from poweruser.config import ProjectConfig
+from poweruser.pr_guard import (
+    PR_GUARD_TAG,
+    PrTrustResult,
+    emit_pr_trust_audit_log,
+    normalize_allow_external_prs,
+    validate_pr_number,
+    validate_pr_trust,
+)
 from poweruser.tracker import IssueTrackerBackend, WorkQueueError
 
 WORKTREE_HARD_BLOCKING_LABELS = frozenset(
@@ -632,6 +641,77 @@ def infer_pr_area_labels(
     )
 
 
+def enforce_github_pr_trust(
+    tracker: IssueTrackerBackend,
+    *,
+    repo: str,
+    cfg: Optional[ProjectConfig],
+    context: str,
+    pr_number: Optional[int] = None,
+    pr_metadata: Optional[Mapping[str, Any]] = None,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
+) -> Optional[PrTrustResult]:
+    """Fail-closed PublicPrAuthorGuard check for GitHub PR lifecycle operations."""
+    try:
+        allow_set = normalize_allow_external_prs(allow_external_prs)
+        if pr_number is not None:
+            pr_number = validate_pr_number(pr_number)
+    except ValueError as exc:
+        raise WorkQueueError(str(exc)) from exc
+
+    if getattr(tracker, "backend_name", "") != "github":
+        return None
+    eff_cfg = cfg if cfg is not None else ProjectConfig(github_repo=repo)
+    if not eff_cfg.rule0.enforce_public_pr_author_guard:
+        return None
+
+    tracker_repo = str(getattr(tracker, "target_name", "") or "").strip().strip("/")
+    caller_repo = str(repo or "").strip().strip("/")
+    if tracker_repo and caller_repo and caller_repo.lower() != tracker_repo.lower():
+        raise WorkQueueError(
+            f"{PR_GUARD_TAG} {context} caller repo `{caller_repo}` does not match tracker target `{tracker_repo}`."
+        )
+    eff_repo = tracker_repo or caller_repo or str(eff_cfg.github_repo or "").strip().strip("/")
+
+    pr_obj: Any = pr_metadata
+    if pr_obj is None:
+        if pr_number is not None:
+            get_pr_fn = getattr(tracker, "get_pr", None)
+            if not callable(get_pr_fn):
+                raise WorkQueueError(
+                    f"{PR_GUARD_TAG} {context} on `{eff_repo}` cannot verify PR #{pr_number}: "
+                    "tracker backend does not expose get_pr()."
+                )
+            pr_obj = get_pr_fn(pr_number)
+        else:
+            raise WorkQueueError(
+                f"{PR_GUARD_TAG} {context} on GitHub repository `{eff_repo}` requires authoritative PR "
+                "metadata (--github-event-path / GITHUB_EVENT_PATH or --pr <N>) to verify PR author, "
+                "same-repo head ownership, and headRefOid."
+            )
+
+    try:
+        trust = validate_pr_trust(
+            pr_obj,
+            repo=eff_repo,
+            trusted_authors=eff_cfg.rule0.trusted_pr_authors,
+            allow_external_prs=sorted(allow_set),
+            enforce=True,
+            require_head_sha=True,
+            pr_number_hint=pr_number,
+        )
+    except ValueError as exc:
+        raise WorkQueueError(str(exc)) from exc
+
+    if not trust.trusted:
+        emit_pr_trust_audit_log(trust, context=context, action="rejected", stream=audit_log_stream)
+        raise WorkQueueError(trust.reason)
+    if trust.overridden:
+        emit_pr_trust_audit_log(trust, context=context, action="override_allowed", stream=audit_log_stream)
+    return trust
+
+
 def apply_pr_area_labels(
     tracker: IssueTrackerBackend,
     cfg: ProjectConfig,
@@ -643,6 +723,8 @@ def apply_pr_area_labels(
     pr_body: Optional[str] = None,
     github_repo: str = "",
     dry_run: bool = False,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
     infer_from_paths_fn: Any,
     normalize_areas_fn: Any,
 ) -> Dict[str, Any]:
@@ -651,6 +733,15 @@ def apply_pr_area_labels(
         raise WorkQueueError(f"PR number must be a positive integer, got {pr_number!r}")
     pr_num = int(pr_number)
     _require_github_token_if_backend(tracker)
+    enforce_github_pr_trust(
+        tracker,
+        repo=github_repo,
+        cfg=cfg,
+        context="label_pr",
+        pr_number=pr_num,
+        allow_external_prs=allow_external_prs,
+        audit_log_stream=audit_log_stream,
+    )
     pr_obj = tracker.get_issue(str(pr_num))
     existing_labels = list(extract_issue_label_names(pr_obj))
     eff_title = pr_title if pr_title is not None else str(pr_obj.get("title") or "")
@@ -807,12 +898,12 @@ def load_pr_body_file(raw_path: str) -> str:
     return _read_non_symlink_text_file(raw_path, label="--pr-body-file")
 
 
-def load_pr_metadata_from_event_file(
+def load_pr_object_from_event_file(
     raw_path: str,
     *,
     label: str = "--github-event-path",
-) -> Tuple[str, str]:
-    """Read `(pr_title, pr_body)` from a GitHub Actions webhook event JSON file (fail-closed)."""
+) -> Dict[str, Any]:
+    """Read and validate the `pull_request` object from a GitHub Actions webhook event JSON file."""
     raw_text = _read_non_symlink_text_file(raw_path, label=label)
     try:
         payload = json.loads(raw_text)
@@ -827,48 +918,61 @@ def load_pr_metadata_from_event_file(
         raise WorkQueueError(f"Fail-closed: {label} ({raw_path}) pull_request.title must be a string.")
     if "body" not in pr_obj or (pr_obj["body"] is not None and not isinstance(pr_obj["body"], str)):
         raise WorkQueueError(f"Fail-closed: {label} ({raw_path}) pull_request.body must be a string or null.")
+    return dict(pr_obj)
+
+
+def load_pr_metadata_from_event_file(
+    raw_path: str,
+    *,
+    label: str = "--github-event-path",
+) -> Tuple[str, str]:
+    """Read `(pr_title, pr_body)` from a GitHub Actions webhook event JSON file (fail-closed)."""
+    pr_obj = load_pr_object_from_event_file(raw_path, label=label)
     return (pr_obj["title"], pr_obj["body"] or "")
 
 
-def resolve_sync_pr_inputs(
+def resolve_sync_pr_inputs_and_metadata(
     *,
     pr_title: Optional[str] = None,
     pr_body: Optional[str] = None,
     pr_body_file: Optional[str] = None,
     github_event_path: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
-) -> Tuple[str, str]:
-    """Resolve `(pr_title, pr_body)` for `sync-pr-issues` without requiring env-var body passing.
-
-    Precedence:
-      - Title: explicit `--pr-title` > explicit `--github-event-path` > `PR_TITLE` env >
-        implicit `GITHUB_EVENT_PATH` env > `""`.
-      - Body: explicit `--pr-body-file` / `--pr-body` (mutually exclusive) > explicit
-        `--github-event-path` > `PR_BODY` env > implicit `GITHUB_EVENT_PATH` env > `""`.
-      - Implicit `GITHUB_EVENT_PATH` env fallback activates only when `--github-event-path`,
-        `--pr-body`, `--pr-body-file`, and `PR_BODY` are all unset.
-    """
+    load_event_metadata_if_present: bool = False,
+) -> Tuple[str, str, Optional[Dict[str, Any]]]:
+    """Resolve `(pr_title, pr_body, pr_metadata_or_none)` for `sync-pr-issues`."""
     env = os.environ if environ is None else environ
     if pr_body is not None and pr_body_file is not None:
         raise WorkQueueError("Fail-closed: cannot specify both --pr-body and --pr-body-file.")
 
-    explicit_event_title: Optional[str] = None
-    explicit_event_body: Optional[str] = None
-    implicit_event_title: Optional[str] = None
-    implicit_event_body: Optional[str] = None
+    explicit_event_obj: Optional[Dict[str, Any]] = None
+    implicit_event_obj: Optional[Dict[str, Any]] = None
+    metadata_only_event_obj: Optional[Dict[str, Any]] = None
 
     if github_event_path is not None:
-        explicit_event_title, explicit_event_body = load_pr_metadata_from_event_file(
+        explicit_event_obj = load_pr_object_from_event_file(
             github_event_path,
             label="--github-event-path",
         )
     elif pr_body is None and pr_body_file is None and "PR_BODY" not in env:
         raw_env_event = env.get("GITHUB_EVENT_PATH")
         if raw_env_event is not None and raw_env_event != "":
-            implicit_event_title, implicit_event_body = load_pr_metadata_from_event_file(
+            implicit_event_obj = load_pr_object_from_event_file(
                 raw_env_event,
                 label="GITHUB_EVENT_PATH",
             )
+    elif load_event_metadata_if_present:
+        raw_env_event = env.get("GITHUB_EVENT_PATH")
+        if raw_env_event is not None and raw_env_event != "":
+            metadata_only_event_obj = load_pr_object_from_event_file(
+                raw_env_event,
+                label="GITHUB_EVENT_PATH",
+            )
+
+    explicit_event_title = explicit_event_obj["title"] if explicit_event_obj is not None else None
+    explicit_event_body = (explicit_event_obj["body"] or "") if explicit_event_obj is not None else None
+    implicit_event_title = implicit_event_obj["title"] if implicit_event_obj is not None else None
+    implicit_event_body = (implicit_event_obj["body"] or "") if implicit_event_obj is not None else None
 
     if pr_title is not None:
         resolved_title = pr_title
@@ -894,6 +998,39 @@ def resolve_sync_pr_inputs(
     else:
         resolved_body = ""
 
+    event_obj = (
+        explicit_event_obj
+        if explicit_event_obj is not None
+        else (implicit_event_obj if implicit_event_obj is not None else metadata_only_event_obj)
+    )
+    return resolved_title, resolved_body, event_obj
+
+
+def resolve_sync_pr_inputs(
+    *,
+    pr_title: Optional[str] = None,
+    pr_body: Optional[str] = None,
+    pr_body_file: Optional[str] = None,
+    github_event_path: Optional[str] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Tuple[str, str]:
+    """Resolve `(pr_title, pr_body)` for `sync-pr-issues` without requiring env-var body passing.
+
+    Precedence:
+      - Title: explicit `--pr-title` > explicit `--github-event-path` > `PR_TITLE` env >
+        implicit `GITHUB_EVENT_PATH` env > `""`.
+      - Body: explicit `--pr-body-file` / `--pr-body` (mutually exclusive) > explicit
+        `--github-event-path` > `PR_BODY` env > implicit `GITHUB_EVENT_PATH` env > `""`.
+      - Implicit `GITHUB_EVENT_PATH` env fallback activates only when `--github-event-path`,
+        `--pr-body`, `--pr-body-file`, and `PR_BODY` are all unset.
+    """
+    resolved_title, resolved_body, _event_obj = resolve_sync_pr_inputs_and_metadata(
+        pr_title=pr_title,
+        pr_body=pr_body,
+        pr_body_file=pr_body_file,
+        github_event_path=github_event_path,
+        environ=environ,
+    )
     return resolved_title, resolved_body
 
 
@@ -905,20 +1042,38 @@ def sync_pr_issue_lifecycle(
     github_repo: str = "",
     pr_open_label: str = "pr-open:local",
     remote_pr_open_label: str = "pr-open:remote",
+    cfg: Optional[ProjectConfig] = None,
+    pr_metadata: Optional[Mapping[str, Any]] = None,
+    pr_number: Optional[int] = None,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
 ) -> Dict[str, Any]:
     """Fail-closed PR issue lifecycle gate and idempotent `pr-open:*` label synchronizer.
 
-    1. Parses strictly closing-keyword (`Closes|Fixes|Resolves #<N>`) issue references from
+    1. On GitHub repositories, verifies PR authorship (`author.login`), same-repo head
+       ownership (`isCrossRepository == false` and `headRepositoryOwner == repo_owner`),
+       and 40-hex `headRefOid` via `PublicPrAuthorGuard` BEFORE mutating any issue.
+    2. Parses strictly closing-keyword (`Closes|Fixes|Resolves #<N>`) issue references from
        ``pr_title`` and ``pr_body``, leaving non-closing informational references (such as
        ``Refs #<N>`` or ``Part of #<N>``) untouched so ``sync-pr-issues`` stays strictly
        symmetric with ``cleanup-merged-issues``.
-    2. Fails closed BEFORE mutating any issue if any closing-keyword open issue carries
+    3. Fails closed BEFORE mutating any issue if any closing-keyword open issue carries
        ``blocked`` or ``needs-decision``.
-    3. Idempotently applies ``pr_open_label`` (preserving ``pr-open:cloud`` or applying
+    4. Idempotently applies ``pr_open_label`` (preserving ``pr-open:cloud`` or applying
        ``remote_pr_open_label`` on remote lanes, never leaving duplicate ``pr-open:*`` labels)
        and strips ``in-progress:*`` and ``needs-design-and-approval``.
     """
     _require_github_token_if_backend(tracker)
+    enforce_github_pr_trust(
+        tracker,
+        repo=github_repo,
+        cfg=cfg,
+        context="sync_pr_issues",
+        pr_number=pr_number,
+        pr_metadata=pr_metadata,
+        allow_external_prs=allow_external_prs,
+        audit_log_stream=audit_log_stream,
+    )
     clean_pr_label = str(pr_open_label or "").strip()
     clean_remote_label = str(remote_pr_open_label or "").strip()
     if not clean_pr_label.startswith("pr-open:") or len(clean_pr_label) <= len("pr-open:"):
@@ -1238,3 +1393,66 @@ def check_public_repo_issue_claim_author(
             f"untrusted account `{author_label}` (expected repository owner `{owner_hint}` or an entry in "
             "`rule0.trusted_issue_authors`)."
         )
+
+
+def register_pr_lifecycle_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Register PR lifecycle subcommands (`retarget-pr`, `promote`, `label-pr`, `sync-pr-issues`, `cleanup-merged-issues`)."""
+    allow_help = (
+        "Explicit single-PR human opt-in allowing an external or fork PR #<N> through "
+        "PublicPrAuthorGuard (repeatable; never env-driven)"
+    )
+    p_rt = sub.add_parser("retarget-pr")
+    p_rt.add_argument("pr", type=int)
+    p_rt.add_argument("--base", required=True)
+    p_rt.add_argument("--dry-run", action="store_true")
+    p_rt.add_argument("--allow-external-pr", action="append", type=int, default=[], help=allow_help)
+
+    p_prom = sub.add_parser("promote")
+    p_prom.add_argument("pr", type=int)
+    p_prom.add_argument("--validation-summary", required=True)
+    p_prom.add_argument("--allow-external-pr", action="append", type=int, default=[], help=allow_help)
+
+    p_lpr = sub.add_parser("label-pr")
+    p_lpr.add_argument("pr", type=int)
+    p_lpr.add_argument("--area", action="append", default=[])
+    p_lpr.add_argument("--files", nargs="*", default=None)
+    p_lpr.add_argument("--pr-title", default=None)
+    p_lpr.add_argument("--pr-body", default=None)
+    p_lpr.add_argument("--dry-run", action="store_true")
+    p_lpr.add_argument("--allow-external-pr", action="append", type=int, default=[], help=allow_help)
+
+    p_sync_pr = sub.add_parser("sync-pr-issues")
+    p_sync_pr.add_argument("--pr", type=int, default=None, help="Optional PR number for authoritative PR metadata verification")
+    p_sync_pr.add_argument(
+        "--pr-title",
+        default=None,
+        help="PR title (overrides --github-event-path, PR_TITLE env var, and GITHUB_EVENT_PATH)",
+    )
+    p_sync_pr.add_argument(
+        "--pr-body",
+        default=None,
+        help="PR body (overrides --github-event-path, PR_BODY env var, and GITHUB_EVENT_PATH)",
+    )
+    p_sync_pr.add_argument(
+        "--pr-body-file",
+        default=None,
+        help="Path to a UTF-8 file containing the PR body (avoids Linux MAX_ARG_STRLEN / E2BIG)",
+    )
+    p_sync_pr.add_argument(
+        "--github-event-path",
+        "--event-path",
+        dest="github_event_path",
+        default=None,
+        help=(
+            "Path to GitHub Actions webhook event JSON (reads pull_request metadata; "
+            "explicit flag overrides PR_TITLE/PR_BODY env vars; auto-read from GITHUB_EVENT_PATH when "
+            "--pr-body, --pr-body-file, and PR_BODY are unset)"
+        ),
+    )
+    p_sync_pr.add_argument("--pr-open-label", default="pr-open:local")
+    p_sync_pr.add_argument("--remote-pr-open-label", default="pr-open:remote")
+    p_sync_pr.add_argument("--allow-external-pr", action="append", type=int, default=[], help=allow_help)
+
+    p_clean_push = sub.add_parser("cleanup-merged-issues")
+    p_clean_push.add_argument("--before-sha", default=None, help="Previous default-branch SHA (defaults to BEFORE_SHA env var)")
+    p_clean_push.add_argument("--head-sha", default=None, help="New default-branch SHA (defaults to HEAD_SHA env var)")

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import unittest
 
-from poweruser.config import load_config
+from poweruser.config import ProjectConfig, Rule0RefConfig, load_config
 from tests._sdid_test_helper import require_sdid
 from poweruser.train import (
     CommandResult,
@@ -59,7 +59,8 @@ class TestTrainSweep(unittest.TestCase):
             return CommandResult(0)
 
         with tempfile.TemporaryDirectory() as td:
-            res = run_sweep(prs=[12, 13], base="integrate/train", dry_run=True, drift_cap_prs=3, repo_dir=Path(td), runner=clean_runner)
+            offline_cfg = ProjectConfig(rule0=Rule0RefConfig(enforce_public_pr_author_guard=False))
+            res = run_sweep(prs=[12, 13], base="integrate/train", dry_run=True, drift_cap_prs=3, repo_dir=Path(td), config=offline_cfg, runner=clean_runner)
             self.assertEqual(res["status"], "dry_run")
             self.assertEqual(res["prs_ahead_of_main"], 3)
             self.assertTrue(res["drift_cap_reached"])
@@ -86,8 +87,9 @@ class TestTrainSweep(unittest.TestCase):
             return CommandResult(0)
 
         with tempfile.TemporaryDirectory() as td:
+            offline_cfg = ProjectConfig(rule0=Rule0RefConfig(enforce_public_pr_author_guard=False))
             with self.assertRaises(TrainSweepError) as ctx:
-                run_sweep(prs=[42], base="integrate/train", skip_retarget=True, repo_dir=Path(td), runner=runner)
+                run_sweep(prs=[42], base="integrate/train", skip_retarget=True, repo_dir=Path(td), config=offline_cfg, runner=runner)
             self.assertEqual(ctx.exception.details["rolled_back_to"], "base111")
             self.assertTrue(any(c == ["git", "reset", "--hard", "base111"] for c in calls))
             self.assertFalse(any(c[:2] == ["git", "submodule"] for c in calls))
@@ -137,6 +139,7 @@ class TestTrainSweep(unittest.TestCase):
                 return _runner
 
             # 1. PR --no-ff merge with .gitmodules runs git submodule update before guard.py and git push
+            offline_cfg = ProjectConfig(rule0=Rule0RefConfig(enforce_public_pr_author_guard=False))
             res = run_sweep(
                 prs=[42],
                 base="integrate/train",
@@ -144,10 +147,11 @@ class TestTrainSweep(unittest.TestCase):
                 skip_retarget=True,
                 skip_full_tests=True,
                 repo_dir=root,
+                config=offline_cfg,
                 runner=make_runner(),
             )
             self.assertEqual(res["status"], "swept")
-            merge_idx = calls.index(["git", "merge", "--no-ff", "pr-42", "-m", "Merge PR #42 into integrate/train"])
+            merge_idx = calls.index(["git", "merge", "--no-ff", "refs/heads/pr-42", "-m", "Merge PR #42 into integrate/train"])
             sub_idx = calls.index(sub_cmd)
             guard_idx = next(i for i, c in enumerate(calls) if any("guard.py" in str(x) for x in c))
             push_idx = calls.index(["git", "push", "origin", "integrate/train"])
@@ -164,6 +168,7 @@ class TestTrainSweep(unittest.TestCase):
                 skip_retarget=True,
                 skip_full_tests=True,
                 repo_dir=root,
+                config=offline_cfg,
                 runner=make_runner(origin_ahead=1),
             )
             self.assertEqual(res_mm["status"], "swept")
@@ -179,6 +184,7 @@ class TestTrainSweep(unittest.TestCase):
                     skip_retarget=True,
                     skip_full_tests=True,
                     repo_dir=root,
+                    config=offline_cfg,
                     runner=make_runner(fail_on_submodule_call=1),
                 )
             self.assertEqual(ctx_pr.exception.details["stage"], "submodule_sync")
@@ -200,13 +206,14 @@ class TestTrainSweep(unittest.TestCase):
                     skip_retarget=True,
                     skip_full_tests=True,
                     repo_dir=root,
+                    config=offline_cfg,
                     runner=make_runner(origin_ahead=1, fail_on_submodule_call=1),
                 )
             self.assertEqual(ctx_mm.exception.details["stage"], "submodule_sync")
             self.assertEqual(ctx_mm.exception.details["synced_ref"], "origin/main")
             self.assertEqual(ctx_mm.exception.details["rolled_back_to"], "base111")
             self.assertIn(["git", "reset", "--hard", "base111"], calls)
-            self.assertNotIn(["git", "merge", "--no-ff", "pr-42", "-m", "Merge PR #42 into integrate/train"], calls)
+            self.assertNotIn(["git", "merge", "--no-ff", "refs/heads/pr-42", "-m", "Merge PR #42 into integrate/train"], calls)
 
             calls.clear()
             with self.assertRaises(TrainSweepError) as ctx_mm_fail_reset:
@@ -217,6 +224,7 @@ class TestTrainSweep(unittest.TestCase):
                     skip_retarget=True,
                     skip_full_tests=True,
                     repo_dir=root,
+                    config=offline_cfg,
                     runner=make_runner(origin_ahead=1, fail_on_submodule_call=1, fail_reset=True),
                 )
             self.assertIsNone(ctx_mm_fail_reset.exception.details["rolled_back_to"])
@@ -237,6 +245,7 @@ class TestTrainSweep(unittest.TestCase):
                 json.dumps(
                     {
                         "schema_version": "1.0",
+                        "rule0": {"enforce_public_pr_author_guard": False},
                         "train": {
                             "test_command": ["npm", "test"],
                             "extra_validation_commands": [["npm", "run", "lint"]],
@@ -304,6 +313,7 @@ class TestTrainSweep(unittest.TestCase):
                 json.dumps(
                     {
                         "schema_version": "1.0",
+                        "queue": {"tracker_backend": "local"},
                         "train": {
                             "pr_refspec_template": "merge-requests/{pr}/head",
                             "test_command": ["echo", "ok"],
@@ -379,7 +389,10 @@ class TestTrainSweep(unittest.TestCase):
             root = Path(td)
             (root / ".agents").mkdir()
             cfg_path = root / ".agents" / "rule0.json"
-            cfg_path.write_text(json.dumps({"schema_version": "1.0"}), encoding="utf-8")
+            cfg_path.write_text(
+                json.dumps({"schema_version": "1.0", "rule0": {"enforce_public_pr_author_guard": False}}),
+                encoding="utf-8",
+            )
             cfg = load_config(root, config_path=cfg_path, require_config=True)
 
             captured_cmds: list[list[str]] = []
@@ -434,7 +447,13 @@ class TestTrainSweep(unittest.TestCase):
             (root / ".agents").mkdir()
             cfg_path = root / ".agents" / "rule0.json"
             cfg_path.write_text(
-                json.dumps({"schema_version": "1.0", "train": {"queue_script": "scripts/missing_queue.py"}}),
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"enforce_public_pr_author_guard": False},
+                        "train": {"queue_script": "scripts/missing_queue.py"},
+                    }
+                ),
                 encoding="utf-8",
             )
             cfg = load_config(root, config_path=cfg_path, require_config=True)
@@ -506,6 +525,7 @@ class TestTrainSweep(unittest.TestCase):
                 json.dumps(
                     {
                         "schema_version": "1.0",
+                        "rule0": {"enforce_public_pr_author_guard": False},
                         "train": {"test_command": ["echo", "ok"]},
                         "spec": {
                             "spec_dir": "spec",
@@ -800,6 +820,7 @@ class TestTrainSweep(unittest.TestCase):
                         {
                             "schema_version": "1.0",
                             "rule0": {"scan_dirs": scan_dirs, "strict_src_dirs": [src_root]},
+                            "queue": {"tracker_backend": "local"},
                             "train": {"compileall_targets": [src_root]},
                             "spec": {
                                 "spec_dir": "spec",
@@ -1687,6 +1708,408 @@ class TestTrainSweep(unittest.TestCase):
             with self.assertRaises(TrainSweepError) as ctx_vtests:
                 run_promotion_sdid_gate(repo_dir=root, config=cfg, base_ref="main")
             self.assertIn("[SpecVerificationTests]", str(ctx_vtests.exception))
+
+
+class TestTrainPublicPrAuthorForkAndShaGuard(unittest.TestCase):
+    """Positive & adversarial negative tests for `#69` (`PublicPrAuthorGuard` & TOCTOU SHA pinning)."""
+
+    def _make_cfg(
+        self,
+        *,
+        enforce: bool = True,
+        trusted_pr_authors: tuple[str, ...] = (),
+        github_repo: str = "owner/pub-repo",
+    ):
+        from poweruser.config import ProjectConfig, Rule0RefConfig, TrainConfig
+
+        return ProjectConfig(
+            github_repo=github_repo,
+            rule0=Rule0RefConfig(
+                enforce_public_pr_author_guard=enforce,
+                trusted_pr_authors=trusted_pr_authors,
+            ),
+            train=TrainConfig(
+                base_branch="integrate/train",
+                compileall_targets=(),
+                guard_script="guard.py",
+                test_command=("echo", "ok"),
+            ),
+        )
+
+    def _make_runner(
+        self,
+        pr_payloads: dict[int, object],
+        *,
+        fetch_head_sha: str | None = None,
+        pr_branch_sha: str | None = None,
+        gh_pr_view_rc: int = 0,
+    ):
+        calls: list[list[str]] = []
+
+        def _runner(cmd, cwd, env):
+            cmd_list = [str(c) for c in cmd]
+            calls.append(cmd_list)
+            if cmd_list[:2] == ["git", "status"]:
+                return CommandResult(0, stdout="")
+            if cmd_list[:3] == ["git", "symbolic-ref", "--short"]:
+                return CommandResult(0, stdout="origin/main\n")
+            if cmd_list[:3] == ["git", "rev-parse", "--verify"]:
+                target = cmd_list[3]
+                if target == "origin/integrate/train":
+                    return CommandResult(0, stdout="base111111111111111111111111111111111111\n")
+                if target == "origin/main":
+                    return CommandResult(0, stdout="main000000000000000000000000000000000000\n")
+                if target == "FETCH_HEAD":
+                    return CommandResult(0, stdout=f"{fetch_head_sha or ''}\n")
+                if target.startswith("refs/heads/pr-"):
+                    return CommandResult(0, stdout=f"{pr_branch_sha or fetch_head_sha or ''}\n")
+                return CommandResult(0, stdout="1111111111111111111111111111111111111111\n")
+            if cmd_list[:3] == ["git", "rev-list", "--count"]:
+                return CommandResult(0, stdout="0\n")
+            if cmd_list[:2] == ["git", "show-ref"]:
+                return CommandResult(1)
+            if cmd_list[:2] == ["git", "log"]:
+                return CommandResult(0, stdout="")
+            if cmd_list[:2] == ["git", "rev-parse"] and cmd_list[2] == "HEAD":
+                return CommandResult(0, stdout="merged2222222222222222222222222222222222\n")
+            if cmd_list[:3] == ["gh", "pr", "view"]:
+                if gh_pr_view_rc != 0:
+                    return CommandResult(gh_pr_view_rc, stderr="gh error")
+                pr_num = int(cmd_list[3])
+                payload = pr_payloads[pr_num]
+                return CommandResult(0, stdout=payload if isinstance(payload, str) else json.dumps(payload))
+            return CommandResult(0, stdout="ok\n")
+
+        return calls, _runner
+
+    def test_trusted_owner_and_collaborator_prs_sweep_and_pin_head_sha(self) -> None:
+        sha1 = "a" * 40
+        sha2 = "b" * 40
+        pr_map = {
+            10: {
+                "number": 10,
+                "author": {"login": "Owner"},
+                "authorAssociation": "OWNER",
+                "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "owner"},
+                "headRefOid": sha1,
+            },
+            11: {
+                "number": 11,
+                "author": {"login": "trusted-dev"},
+                "authorAssociation": "COLLABORATOR",
+                "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "owner"},
+                "headRefOid": sha2,
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "guard.py").write_text("# stub\n", encoding="utf-8")
+            cfg = self._make_cfg(trusted_pr_authors=("@trusted-dev",))
+
+            calls1, runner1 = self._make_runner(pr_map, fetch_head_sha=sha1)
+            res1 = run_sweep(prs=[10], skip_retarget=True, repo_dir=root, config=cfg, runner=runner1)
+            self.assertEqual(res1["status"], "swept")
+            self.assertEqual(res1["verified_pr_heads"], {"10": sha1})
+            self.assertIn(["git", "rev-parse", "--verify", "FETCH_HEAD"], calls1)
+            self.assertIn(["git", "rev-parse", "--verify", "refs/heads/pr-10"], calls1)
+            # Merges exact pinned 40-hex commit SHA (eliminates refs/tags/pr-<N> shadowing)
+            self.assertIn(["git", "merge", "--no-ff", sha1, "-m", "Merge PR #10 into integrate/train"], calls1)
+
+            calls2, runner2 = self._make_runner(pr_map, fetch_head_sha=sha2)
+            res2 = run_sweep(prs=[11], skip_retarget=True, repo_dir=root, config=cfg, runner=runner2)
+            self.assertEqual(res2["status"], "swept")
+            self.assertEqual(res2["verified_pr_heads"], {"11": sha2})
+            self.assertTrue(any(c[:3] == ["gh", "pr", "view"] for c in calls2))
+
+            # Missing github_repo + non-GitHub origin fails closed BEFORE any git fetch when guard enabled!
+            cfg_no_slug = self._make_cfg(github_repo="")
+            calls_no_slug, runner_no_slug = self._make_runner({})
+            with self.assertRaises(TrainSweepError) as cm_no_slug:
+                run_sweep(prs=[10], skip_retarget=True, repo_dir=root, config=cfg_no_slug, runner=runner_no_slug)
+            self.assertIn("[PublicPrAuthorGuard]", str(cm_no_slug.exception))
+            self.assertFalse(any(c[:2] == ["git", "fetch"] for c in calls_no_slug))
+
+            # Even when enforce_public_pr_author_guard=False, GitHub sweeps STILL pin TOCTOU headRefOid!
+            cfg_off = self._make_cfg(enforce=False)
+            _calls_off, runner_off = self._make_runner(pr_map, fetch_head_sha="f" * 40)
+            with self.assertRaises(TrainSweepError) as cm_off:
+                run_sweep(prs=[10], skip_retarget=True, repo_dir=root, config=cfg_off, runner=runner_off)
+            self.assertEqual(cm_off.exception.details["stage"], "verify-pr-head-sha")
+
+    def test_adversarial_untrusted_author_fork_and_malformed_metadata_fail_closed_before_fetch(self) -> None:
+        good_sha = "1" * 40
+        bad_cases = [
+            (
+                "external_author",
+                {
+                    "number": 50,
+                    "author": {"login": "attacker"},
+                    "authorAssociation": "NONE",
+                    "isCrossRepository": False,
+                    "headRepositoryOwner": {"login": "owner"},
+                    "headRefOid": good_sha,
+                },
+                "untrusted_author",
+            ),
+            (
+                "cross_repo_fork_flag",
+                {
+                    "number": 50,
+                    "author": {"login": "owner"},
+                    "authorAssociation": "OWNER",
+                    "isCrossRepository": True,
+                    "headRepositoryOwner": {"login": "owner"},
+                    "headRefOid": good_sha,
+                },
+                "cross_repository_pr",
+            ),
+            (
+                "cross_repo_head_owner_mismatch",
+                {
+                    "number": 50,
+                    "author": {"login": "owner"},
+                    "authorAssociation": "OWNER",
+                    "isCrossRepository": False,
+                    "headRepositoryOwner": {"login": "fork-attacker"},
+                    "headRefOid": good_sha,
+                },
+                "head_repo_owner_mismatch",
+            ),
+            (
+                "missing_author_spoofed_association",
+                {
+                    "number": 50,
+                    "author": None,
+                    "authorAssociation": "OWNER",
+                    "isCrossRepository": False,
+                    "headRepositoryOwner": {"login": "owner"},
+                    "headRefOid": good_sha,
+                },
+                "missing_author",
+            ),
+            (
+                "missing_head_repo_owner",
+                {
+                    "number": 50,
+                    "author": {"login": "owner"},
+                    "isCrossRepository": False,
+                    "headRepositoryOwner": {},
+                    "headRefOid": good_sha,
+                },
+                "missing_head_repo_owner",
+            ),
+            (
+                "non_bool_is_cross_repository",
+                {
+                    "number": 50,
+                    "author": {"login": "owner"},
+                    "isCrossRepository": "false",
+                    "headRepositoryOwner": {"login": "owner"},
+                    "headRefOid": good_sha,
+                },
+                "missing_cross_repo_metadata",
+            ),
+            (
+                "malformed_head_ref_oid",
+                {
+                    "number": 50,
+                    "author": {"login": "owner"},
+                    "isCrossRepository": False,
+                    "headRepositoryOwner": {"login": "owner"},
+                    "headRefOid": "deadbeef",
+                },
+                "invalid_head_sha",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "guard.py").write_text("# stub\n", encoding="utf-8")
+            cfg = self._make_cfg()
+
+            for label, payload, expected_code in bad_cases:
+                with self.subTest(case=label):
+                    calls, runner = self._make_runner({50: payload}, fetch_head_sha=good_sha)
+                    audit_buf = io.StringIO()
+                    with self.assertRaises(TrainSweepError) as cm:
+                        run_sweep(
+                            prs=[50],
+                            skip_retarget=False,
+                            repo_dir=root,
+                            config=cfg,
+                            runner=runner,
+                            audit_log_stream=audit_buf,
+                        )
+                    self.assertIn("[PublicPrAuthorGuard]", str(cm.exception))
+                    self.assertEqual(cm.exception.details["stage"], "pr_trust_guard")
+                    self.assertEqual(cm.exception.details["pr_trust_audit"]["reason_code"], expected_code)
+                    audit_line = json.loads(audit_buf.getvalue().strip())
+                    self.assertEqual(audit_line["action"], "rejected")
+                    self.assertEqual(audit_line["reason_code"], expected_code)
+                    self.assertFalse(any(c[:2] == ["git", "fetch"] for c in calls), calls)
+                    self.assertFalse(any("retarget-pr" in c for c in calls), calls)
+                    self.assertFalse(any(c[:2] == ["git", "merge"] for c in calls), calls)
+                    self.assertFalse(any("guard.py" in tok for c in calls for tok in c), calls)
+                    self.assertFalse(any(c == ["echo", "ok"] for c in calls), calls)
+
+            calls_err, runner_err = self._make_runner({}, gh_pr_view_rc=1)
+            with self.assertRaises(TrainSweepError) as cm_err:
+                run_sweep(prs=[50], skip_retarget=True, repo_dir=root, config=cfg, runner=runner_err)
+            self.assertIn("[PublicPrAuthorGuard]", str(cm_err.exception))
+            self.assertFalse(any(c[:2] == ["git", "fetch"] for c in calls_err))
+
+    def test_toctou_fetch_head_mismatch_blocks_merge_and_validation(self) -> None:
+        verified_sha = "a" * 40
+        force_pushed_sha = "f" * 40
+        pr_map = {
+            60: {
+                "number": 60,
+                "author": {"login": "owner"},
+                "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "owner"},
+                "headRefOid": verified_sha,
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "guard.py").write_text("# stub\n", encoding="utf-8")
+            cfg = self._make_cfg()
+            calls, runner = self._make_runner(pr_map, fetch_head_sha=force_pushed_sha)
+            with self.assertRaises(TrainSweepError) as cm:
+                run_sweep(prs=[60], skip_retarget=True, repo_dir=root, config=cfg, runner=runner)
+            self.assertIn("[PublicPrAuthorGuard]", str(cm.exception))
+            self.assertIn("TOCTOU", str(cm.exception))
+            self.assertEqual(cm.exception.details["stage"], "verify-pr-head-sha")
+            self.assertEqual(cm.exception.details["expected_head_sha"], verified_sha)
+            self.assertEqual(cm.exception.details["fetched_sha"], force_pushed_sha)
+            self.assertIn(["git", "branch", "-D", "pr-60"], calls)
+            self.assertFalse(any(c[:2] == ["git", "merge"] for c in calls), calls)
+            self.assertFalse(any("guard.py" in tok for c in calls for tok in c), calls)
+            self.assertFalse(any(c == ["echo", "ok"] for c in calls), calls)
+
+    def test_allow_external_pr_opt_in_is_single_pr_scoped_and_still_pins_head_sha(self) -> None:
+        fork_sha = "c" * 40
+        pr_map = {
+            77: {
+                "number": 77,
+                "author": {"login": "external-contributor"},
+                "isCrossRepository": True,
+                "headRepositoryOwner": {"login": "external-contributor"},
+                "headRefOid": fork_sha,
+            },
+            78: {
+                "number": 78,
+                "author": {"login": "other-external"},
+                "isCrossRepository": True,
+                "headRepositoryOwner": {"login": "other-external"},
+                "headRefOid": "d" * 40,
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "guard.py").write_text("# stub\n", encoding="utf-8")
+            cfg = self._make_cfg()
+
+            calls_ok, runner_ok = self._make_runner(pr_map, fetch_head_sha=fork_sha)
+            audit_buf = io.StringIO()
+            res = run_sweep(
+                prs=[77],
+                skip_retarget=False,
+                allow_external_prs=[77],
+                repo_dir=root,
+                config=cfg,
+                runner=runner_ok,
+                audit_log_stream=audit_buf,
+            )
+            self.assertEqual(res["status"], "swept")
+            self.assertEqual(res["verified_pr_heads"], {"77": fork_sha})
+            retarget_cmds = [c for c in calls_ok if "retarget-pr" in c]
+            self.assertEqual(len(retarget_cmds), 1)
+            self.assertIn("--allow-external-pr", retarget_cmds[0])
+            self.assertIn("77", retarget_cmds[0])
+            audit_rec = json.loads(audit_buf.getvalue().strip())
+            self.assertEqual(audit_rec["action"], "override_allowed")
+
+            calls_deny, runner_deny = self._make_runner(pr_map, fetch_head_sha=fork_sha)
+            with self.assertRaises(TrainSweepError) as cm_deny:
+                run_sweep(
+                    prs=[77, 78],
+                    skip_retarget=True,
+                    allow_external_prs=[77],
+                    repo_dir=root,
+                    config=cfg,
+                    runner=runner_deny,
+                )
+            self.assertIn("#78", str(cm_deny.exception))
+            self.assertFalse(any(c[:2] == ["git", "fetch"] for c in calls_deny))
+
+            _calls_toctou, runner_toctou = self._make_runner(pr_map, fetch_head_sha="e" * 40)
+            with self.assertRaises(TrainSweepError) as cm_toctou:
+                run_sweep(
+                    prs=[77],
+                    skip_retarget=True,
+                    allow_external_prs=[77],
+                    repo_dir=root,
+                    config=cfg,
+                    runner=runner_toctou,
+                )
+            self.assertEqual(cm_toctou.exception.details["stage"], "verify-pr-head-sha")
+
+            parsed = build_parser().parse_args(["--prs", "77", "--allow-external-pr", "77"])
+            self.assertEqual(parsed.allow_external_pr, [77])
+
+    def test_merge_pr_verified_passes_match_head_commit_and_blocks_untrusted(self) -> None:
+        from poweruser.pr_guard import build_gh_pr_merge_command
+        from poweruser.train import merge_pr_verified
+
+        head_sha = "9" * 40
+        pr_map = {
+            81: {
+                "number": 81,
+                "author": {"login": "owner"},
+                "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "owner"},
+                "headRefOid": head_sha,
+            },
+            82: {
+                "number": 82,
+                "author": {"login": "stranger"},
+                "isCrossRepository": True,
+                "headRepositoryOwner": {"login": "stranger"},
+                "headRefOid": head_sha,
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg = self._make_cfg()
+
+            calls_ok, runner_ok = self._make_runner(pr_map)
+            res = merge_pr_verified(81, repo_dir=root, config=cfg, merge_method="squash", runner=runner_ok)
+            self.assertEqual(res["status"], "merged")
+            self.assertEqual(res["head_sha"], head_sha)
+            expected_cmd = build_gh_pr_merge_command(
+                81, repo="owner/pub-repo", expected_head_sha=head_sha, merge_method="squash"
+            )
+            self.assertIn("--match-head-commit", expected_cmd)
+            self.assertIn(head_sha, expected_cmd)
+            self.assertIn(expected_cmd, calls_ok)
+
+            calls_bad, runner_bad = self._make_runner(pr_map)
+            with self.assertRaises(TrainSweepError) as cm_bad:
+                merge_pr_verified(82, repo_dir=root, config=cfg, runner=runner_bad)
+            self.assertIn("[PublicPrAuthorGuard]", str(cm_bad.exception))
+            self.assertFalse(any(c[:3] == ["gh", "pr", "merge"] for c in calls_bad))
+
+            with self.assertRaises(ValueError):
+                build_gh_pr_merge_command(81, repo="owner/pub-repo", expected_head_sha="short")
+
+            # Bool / negative PR numbers fail closed upfront before invoking gh
+            for bad_pr in (True, False, 0, -1):
+                calls_bp, runner_bp = self._make_runner(pr_map)
+                with self.assertRaises(TrainSweepError):
+                    merge_pr_verified(bad_pr, repo_dir=root, config=cfg, runner=runner_bp)  # type: ignore[arg-type]
+                self.assertEqual(calls_bp, [])
 
 
 if __name__ == "__main__":

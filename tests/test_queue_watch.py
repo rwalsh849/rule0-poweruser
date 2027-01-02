@@ -368,8 +368,157 @@ class TestQueueWatchAndStaleAudit(unittest.TestCase):
             self.assertEqual(a_rev.remaining_quota_pct, 12.5)
             self.assertEqual(a_rev.prs_ahead_of_main, 1)
 
-            a_wait = p.parse_args(["wait-next", "--checkpoint-path", "auto"])
+            a_wait = p.parse_args(["wait-next", "--checkpoint-path", "auto", "--allow-external-pr", "77"])
             self.assertEqual(a_wait.checkpoint_path, "auto")
+            self.assertEqual(a_wait.allow_external_pr, [77])
+
+    def test_fetch_open_prs_for_train_enforces_pr_author_fork_sha_guard_and_emits_audit_logs(self) -> None:
+        import io
+        from unittest import mock
+
+        good_sha = "a" * 40
+        good_sha2 = "b" * 40
+        fork_sha = "c" * 40
+        sample_prs = [
+            # 1. Trusted owner same-repo PR -> included
+            {
+                "number": 10,
+                "title": "Owner PR",
+                "html_url": "https://github.com/owner/repo/pull/10",
+                "draft": False,
+                "user": {"login": "Owner"},
+                "head": {
+                    "ref": "feat/owner-pr",
+                    "sha": good_sha,
+                    "repo": {"full_name": "owner/repo", "owner": {"login": "owner"}},
+                },
+                "base": {"repo": {"full_name": "owner/repo"}},
+            },
+            # 2. Trusted collaborator same-repo PR -> included when in trusted_pr_authors
+            {
+                "number": 11,
+                "title": "Trusted collab PR",
+                "html_url": "https://github.com/owner/repo/pull/11",
+                "draft": False,
+                "user": {"login": "maintainer2"},
+                "head": {
+                    "ref": "feat/collab",
+                    "sha": good_sha2,
+                    "repo": {"full_name": "owner/repo", "owner": {"login": "owner"}},
+                },
+                "base": {"repo": {"full_name": "owner/repo"}},
+            },
+            # 3. External author same-repo PR -> excluded
+            {
+                "number": 12,
+                "title": "External PR",
+                "html_url": "https://github.com/owner/repo/pull/12",
+                "draft": False,
+                "user": {"login": "stranger"},
+                "head": {
+                    "ref": "feat/external",
+                    "sha": fork_sha,
+                    "repo": {"full_name": "owner/repo", "owner": {"login": "owner"}},
+                },
+                "base": {"repo": {"full_name": "owner/repo"}},
+            },
+            # 4. Cross-repo fork PR -> excluded unless explicitly allowed
+            {
+                "number": 13,
+                "title": "Fork PR",
+                "html_url": "https://github.com/owner/repo/pull/13",
+                "draft": False,
+                "user": {"login": "attacker"},
+                "head": {
+                    "ref": "evil",
+                    "sha": fork_sha,
+                    "repo": {"full_name": "attacker/repo", "owner": {"login": "attacker"}},
+                },
+                "base": {"repo": {"full_name": "owner/repo"}},
+            },
+            # 5. Deleted fork (head.repo is None) -> fail closed
+            {
+                "number": 14,
+                "title": "Deleted fork PR",
+                "html_url": "https://github.com/owner/repo/pull/14",
+                "draft": False,
+                "user": {"login": "owner"},
+                "head": {"ref": "gone", "sha": good_sha, "repo": None},
+                "base": {"repo": {"full_name": "owner/repo"}},
+            },
+            # 6. Missing user.login -> fail closed
+            {
+                "number": 15,
+                "title": "Ghost PR",
+                "html_url": "https://github.com/owner/repo/pull/15",
+                "draft": False,
+                "user": None,
+                "head": {
+                    "ref": "ghost",
+                    "sha": good_sha,
+                    "repo": {"full_name": "owner/repo", "owner": {"login": "owner"}},
+                },
+            },
+            # 7. Malformed head.sha -> fail closed even if --allow-external-pr is passed!
+            {
+                "number": 16,
+                "title": "Bad SHA PR",
+                "html_url": "https://github.com/owner/repo/pull/16",
+                "draft": False,
+                "user": {"login": "owner"},
+                "head": {
+                    "ref": "bad-sha",
+                    "sha": "not-a-sha",
+                    "repo": {"full_name": "owner/repo", "owner": {"login": "owner"}},
+                },
+            },
+        ]
+        cfg = pu_config.ProjectConfig(
+            github_repo="owner/repo",
+            rule0=pu_config.Rule0RefConfig(
+                enforce_public_pr_author_guard=True,
+                trusted_pr_authors=("@maintainer2",),
+            ),
+        )
+        fake_proc = subprocess.CompletedProcess(["gh", "api"], 0, stdout=json.dumps(sample_prs), stderr="")
+        audit_buf = io.StringIO()
+        with (
+            mock.patch.object(qw.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(qw.subprocess, "run", return_value=fake_proc),
+        ):
+            prs = qw._fetch_open_prs_for_train(
+                "owner/repo",
+                "integrate/train",
+                cfg=cfg,
+                audit_log_stream=audit_buf,
+            )
+        self.assertEqual([p["number"] for p in prs], [10, 11])
+        self.assertEqual(prs[0]["head_sha"], good_sha)
+        self.assertEqual(prs[1]["head_sha"], good_sha2)
+        audit_records = [json.loads(line) for line in audit_buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(audit_records), 5)
+        self.assertEqual({r["pr"] for r in audit_records}, {12, 13, 14, 15, 16})
+        self.assertTrue(all(r["guard"] == "PublicPrAuthorGuard" and r["action"] == "skipped" for r in audit_records))
+
+        # Scoped --allow-external-pr 13 permits fork PR #13 ONLY, still rejects #12/#14/#15 and bad-SHA #16!
+        audit_buf2 = io.StringIO()
+        with (
+            mock.patch.object(qw.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(qw.subprocess, "run", return_value=fake_proc),
+        ):
+            prs_override = qw._fetch_open_prs_for_train(
+                "owner/repo",
+                "integrate/train",
+                cfg=cfg,
+                allow_external_prs=[13, 16],
+                audit_log_stream=audit_buf2,
+            )
+        self.assertEqual([p["number"] for p in prs_override], [10, 11, 13])
+        audit_records2 = [json.loads(line) for line in audit_buf2.getvalue().splitlines() if line.strip()]
+        by_pr = {r["pr"]: r for r in audit_records2}
+        self.assertEqual(by_pr[13]["action"], "override_allowed")
+        self.assertEqual(by_pr[16]["action"], "skipped")
+        self.assertEqual(by_pr[16]["reason_code"], "invalid_head_sha")
 
 
 if __name__ == "__main__":

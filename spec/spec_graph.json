@@ -24,7 +24,8 @@
         "spec/schemas/poweruser_config.schema.json"
       ],
       "source_issues": [
-        "rwalsh849/rule0-poweruser#1"
+        "rwalsh849/rule0-poweruser#1",
+        "rwalsh849/rule0-poweruser#69"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -47,7 +48,8 @@
         "rwalsh849/rule0-poweruser#28",
         "rwalsh849/rule0-poweruser#32",
         "rwalsh849/rule0-poweruser#43",
-        "rwalsh849/rule0-poweruser#49"
+        "rwalsh849/rule0-poweruser#49",
+        "rwalsh849/rule0-poweruser#69"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -68,7 +70,8 @@
       "source_issues": [
         "rwalsh849/rule0-poweruser#1",
         "rwalsh849/rule0-poweruser#28",
-        "rwalsh849/rule0-poweruser#29"
+        "rwalsh849/rule0-poweruser#29",
+        "rwalsh849/rule0-poweruser#69"
       ],
       "source_prs": [],
       "status": "implemented",
@@ -139,7 +142,7 @@
   ],
   "contracts": [],
   "coverage": {
-    "issue_count": 13,
+    "issue_count": 14,
     "issues": {
       "rwalsh849/rule0-poweruser#1": {
         "capabilities": [
@@ -221,6 +224,14 @@
         ],
         "decisions": []
       },
+      "rwalsh849/rule0-poweruser#69": {
+        "capabilities": [
+          "CAP-001",
+          "CAP-002",
+          "CAP-003"
+        ],
+        "decisions": []
+      },
       "rwalsh849/rule0-poweruser#9": {
         "capabilities": [
           "CAP-004",
@@ -244,6 +255,7 @@
       "rwalsh849/rule0-poweruser#48",
       "rwalsh849/rule0-poweruser#49",
       "rwalsh849/rule0-poweruser#52",
+      "rwalsh849/rule0-poweruser#69",
       "rwalsh849/rule0-poweruser#9"
     ],
     "source_prs": []
@@ -337,6 +349,7 @@
         "poweruser/__init__.py",
         "poweruser/_compat.py",
         "poweruser/config.py",
+        "poweruser/pr_guard.py",
         "poweruser/rule0_plugin.py"
       ],
       "name": "Poweruser Config & Rule0 Plugin Seam",
@@ -426,6 +439,7 @@
         "github_repo",
         "queue",
         "repo_name",
+        "rule0",
         "schema_version",
         "subagent_stats",
         "train",

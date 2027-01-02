@@ -238,6 +238,27 @@ class TestTrainGuardCacheReuseAndAutoSelectTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd_list, 0, "integrate/train\n", "")
             if cmd_list[:3] == ["git", "rev-parse", "--verify"]:
                 return subprocess.CompletedProcess(cmd_list, 0, "1111111111111111111111111111111111111111\n", "")
+            if cmd_list[:3] == ["gh", "pr", "view"]:
+                pr_num = int(cmd_list[3])
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    0,
+                    json.dumps(
+                        {
+                            "number": pr_num,
+                            "author": {"login": "acme"},
+                            "authorAssociation": "OWNER",
+                            "isCrossRepository": False,
+                            "headRepositoryOwner": {"login": "acme"},
+                            "headRefOid": "1111111111111111111111111111111111111111",
+                            "headRefName": f"feat/pr-{pr_num}",
+                            "title": f"PR #{pr_num}",
+                            "url": f"https://github.com/acme/demo/pull/{pr_num}",
+                            "isDraft": False,
+                        }
+                    ),
+                    "",
+                )
             if cmd_list[:3] == ["git", "rev-parse", "HEAD"]:
                 return subprocess.CompletedProcess(cmd_list, 0, "2222222222222222222222222222222222222222\n", "")
             if cmd_list[:3] == ["git", "rev-list", "--count"]:

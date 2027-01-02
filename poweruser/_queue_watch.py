@@ -22,6 +22,11 @@ from pathlib import Path
 from typing import Any
 
 from poweruser.config import ProjectConfig
+from poweruser.pr_guard import (
+    emit_pr_trust_audit_log,
+    normalize_allow_external_prs,
+    validate_pr_trust,
+)
 
 DEFAULT_WATCH_POLL_INTERVAL_SECONDS: int = 60
 DEFAULT_WATCH_MAX_CONTEXT_TOKENS: int = 200_000
@@ -279,8 +284,16 @@ def audit_stale_claims(
     }
 
 
-def _fetch_open_prs_for_train(slug: str, base_branch: str) -> list[dict[str, Any]]:
-    """Query open non-draft PRs targeting `base_branch` via `gh api` (best-effort)."""
+def _fetch_open_prs_for_train(
+    slug: str,
+    base_branch: str,
+    *,
+    cfg: ProjectConfig | None = None,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
+) -> list[dict[str, Any]]:
+    """Query open non-draft PRs targeting `base_branch` via `gh api`, filtered fail-closed by PublicPrAuthorGuard."""
+    allow_set = normalize_allow_external_prs(allow_external_prs)
     if "/" not in slug or not shutil.which("gh"):
         return []
     try:
@@ -305,16 +318,49 @@ def _fetch_open_prs_for_train(slug: str, base_branch: str) -> list[dict[str, Any
         return []
     if not isinstance(parsed, list):
         return []
+
+    enforce_guard = cfg.rule0.enforce_public_pr_author_guard if cfg is not None else True
+    trusted_authors = cfg.rule0.trusted_pr_authors if cfg is not None else ()
     out: list[dict[str, Any]] = []
     for pr in parsed:
         if not isinstance(pr, Mapping) or bool(pr.get("draft")):
             continue
+        trust = validate_pr_trust(
+            pr,
+            repo=slug,
+            trusted_authors=trusted_authors,
+            allow_external_prs=sorted(allow_set),
+            enforce=enforce_guard,
+            require_head_sha=True,
+        )
+        if not trust.trusted:
+            emit_pr_trust_audit_log(
+                trust,
+                context="queue_watch",
+                action="skipped",
+                stream=audit_log_stream,
+            )
+            continue
+        if trust.overridden:
+            emit_pr_trust_audit_log(
+                trust,
+                context="queue_watch",
+                action="override_allowed",
+                stream=audit_log_stream,
+            )
+        head_branch = (
+            str((pr.get("head") or {}).get("ref") or "")
+            if isinstance(pr.get("head"), Mapping)
+            else str(pr.get("headRefName") or "")
+        )
         out.append(
             {
-                "number": pr.get("number"),
+                "number": trust.pr_number,
                 "title": str(pr.get("title") or ""),
-                "url": str(pr.get("html_url") or ""),
-                "head_branch": str((pr.get("head") or {}).get("ref") or "") if isinstance(pr.get("head"), Mapping) else "",
+                "url": str(pr.get("html_url") or pr.get("url") or ""),
+                "head_branch": head_branch,
+                "head_sha": trust.head_sha,
+                "author": trust.author,
             }
         )
     return out
@@ -729,6 +775,7 @@ def register_watch_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentP
     p_wait.add_argument("--timeout-seconds", type=int, default=3600, help="Max wait seconds (0 = single check, default: 3600)")
     p_wait.add_argument("--no-needs-spec", action="store_true", help="Do not wake on Stage-1 needs_spec issues")
     p_wait.add_argument("--watch-prs", action="store_true", help="Also wake when non-draft PRs target the integration branch")
+    p_wait.add_argument("--allow-external-pr", action="append", type=int, default=[], help="Explicit single-PR human opt-in allowing an external or fork PR #<N> through PublicPrAuthorGuard (repeatable)")
     p_wait.add_argument("--ignore-issue", action="append", default=[], help="Issue ID/number to ignore (repeatable)")
     p_wait.add_argument("--max-context-tokens", type=int, default=None, help="Override rollover context ceiling (default: config/200000; 0=off)")
     p_wait.add_argument("--max-waves", type=int, default=None, help="Override max waves before rollover (default: config/10; 0=off)")
@@ -774,6 +821,7 @@ def register_watch_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentP
     p_rev.add_argument("--area", default=None, help="Optional area:* filter")
     p_rev.add_argument("--no-needs-spec", action="store_true", help="Do not revive for Stage-1 needs_spec issues")
     p_rev.add_argument("--watch-prs", action="store_true", help="Also revive when non-draft PRs target the integration branch")
+    p_rev.add_argument("--allow-external-pr", action="append", type=int, default=[], help="Explicit single-PR human opt-in allowing an external or fork PR #<N> through PublicPrAuthorGuard (repeatable)")
     p_rev.add_argument(
         "--checkpoint-path",
         default="auto",
@@ -824,6 +872,7 @@ def dispatch_watch_command(
             )
         return {"checkpoint_path": str(ckpt_path), "checkpoint": load_wave_checkpoint(ckpt_path)}
     if args.command == "revive-check":
+        allow_ext = sorted(normalize_allow_external_prs(getattr(args, "allow_external_pr", ())))
         slug = target if "/" in target else cfg.github_repo
         raw_ckpt = str(getattr(args, "checkpoint_path", "auto") or "").strip()
         ckpt_file: Path | None = None
@@ -848,7 +897,16 @@ def dispatch_watch_command(
             checkpoint_file=ckpt_file,
             include_needs_spec=not bool(args.no_needs_spec),
             watch_prs=bool(args.watch_prs),
-            open_prs_fn=(lambda: _fetch_open_prs_for_train(slug, cfg.queue.integration_branch)) if args.watch_prs else None,
+            open_prs_fn=(
+                lambda: _fetch_open_prs_for_train(
+                    slug,
+                    cfg.queue.integration_branch,
+                    cfg=cfg,
+                    allow_external_prs=allow_ext,
+                )
+            )
+            if args.watch_prs
+            else None,
             max_context_tokens=args.max_context_tokens,
             max_waves=args.max_waves,
             min_quota_pct=args.min_quota_pct,
@@ -860,6 +918,7 @@ def dispatch_watch_command(
             release_stale=bool(args.release_stale),
         )
     if args.command == "wait-next":
+        allow_ext = sorted(normalize_allow_external_prs(getattr(args, "allow_external_pr", ())))
         slug = target if "/" in target else cfg.github_repo
         ckpt_file = resolve_wave_checkpoint_path(repo_dir, args.checkpoint_path) if args.checkpoint_path else None
         return wait_for_next_work(
@@ -876,7 +935,16 @@ def dispatch_watch_command(
             timeout_seconds=args.timeout_seconds,
             include_needs_spec=not bool(args.no_needs_spec),
             watch_prs=bool(args.watch_prs),
-            open_prs_fn=(lambda: _fetch_open_prs_for_train(slug, cfg.queue.integration_branch)) if args.watch_prs else None,
+            open_prs_fn=(
+                lambda: _fetch_open_prs_for_train(
+                    slug,
+                    cfg.queue.integration_branch,
+                    cfg=cfg,
+                    allow_external_prs=allow_ext,
+                )
+            )
+            if args.watch_prs
+            else None,
             ignore_issues=args.ignore_issue,
             max_context_tokens=args.max_context_tokens,
             max_waves=args.max_waves,

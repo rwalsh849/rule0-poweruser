@@ -2760,5 +2760,315 @@ class PublicRepoIssueAuthorTrustTests(unittest.TestCase):
         self.assertEqual([i["number"] for i in listed_off["claimable_now"]], [10, 11, 12])
 
 
+class PublicRepoPrAuthorForkAndShaGuardTests(unittest.TestCase):
+    """Positive & adversarial negative tests for `#69` in config, retarget-pr, promote, label-pr, and sync-pr-issues."""
+
+    def test_config_loads_and_validates_pr_author_guard_settings(self) -> None:
+        from poweruser.config import ConfigError, load_config
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / ".agents").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "github_repo": "owner/pub-repo",
+                        "rule0": {
+                            "enforce_public_pr_author_guard": True,
+                            "trusted_pr_authors": ["@maintainer2", "dependabot[bot]"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(root)
+            self.assertTrue(cfg.rule0.enforce_public_pr_author_guard)
+            self.assertEqual(cfg.rule0.trusted_pr_authors, ("@maintainer2", "dependabot[bot]"))
+
+            # Malformed bool or wildcard/empty/invalid trusted_pr_authors fail closed
+            for bad_rule0 in (
+                {"enforce_public_pr_author_guard": "yes"},
+                {"trusted_pr_authors": "maintainer2"},
+                {"trusted_pr_authors": ["*"]},
+                {"trusted_pr_authors": [""]},
+                {"trusted_pr_authors": ["owner/evil"]},
+                {"trusted_pr_authors": ["bad login"]},
+                {"trusted_pr_authors": ["'quoted'"]},
+                {"trusted_pr_authors": ["@ spaced"]},
+            ):
+                (root / ".agents" / "rule0.json").write_text(
+                    json.dumps({"schema_version": "1.0", "rule0": bad_rule0}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ConfigError):
+                    load_config(root)
+
+    def test_retarget_promote_label_and_sync_pr_issues_enforce_pr_trust_guard(self) -> None:
+        from poweruser import queue
+        from poweruser._queue_lifecycle import sync_pr_issue_lifecycle
+        from poweruser.config import ProjectConfig, QueueConfig, Rule0RefConfig
+
+        good_sha = "a" * 40
+        owner_pr = {
+            "number": 20,
+            "node_id": "PR_node_20",
+            "title": "[WIP] Owner fix (Closes #10)",
+            "body": "Closes #10\n",
+            "draft": True,
+            "user": {"login": "owner"},
+            "head": {
+                "ref": "feat/owner-fix",
+                "sha": good_sha,
+                "repo": {"full_name": "owner/pub-repo", "owner": {"login": "owner"}},
+            },
+            "base": {"ref": "main", "repo": {"full_name": "owner/pub-repo"}},
+            "labels": [],
+        }
+        fork_pr = {
+            "number": 21,
+            "node_id": "PR_node_21",
+            "title": "[WIP] Fork PR (Closes #10)",
+            "body": "Closes #10\n",
+            "draft": True,
+            "user": {"login": "stranger"},
+            "head": {
+                "ref": "feat/fork",
+                "sha": "b" * 40,
+                "repo": {"full_name": "stranger/pub-repo", "owner": {"login": "stranger"}},
+            },
+            "base": {"ref": "main", "repo": {"full_name": "owner/pub-repo"}},
+            "labels": [],
+        }
+        bad_sha_pr = {
+            **owner_pr,
+            "number": 22,
+            "head": {
+                "ref": "feat/bad-sha",
+                "sha": "short",
+                "repo": {"full_name": "owner/pub-repo", "owner": {"login": "owner"}},
+            },
+        }
+        issue_10 = {
+            "number": 10,
+            "state": "open",
+            "title": "Target issue",
+            "labels": [{"name": "in-progress:local"}, {"name": "area:core"}],
+        }
+
+        mutations: list[tuple[str, str, object]] = []
+
+        def _req(method: str, url: str, payload: object, token: str) -> object:
+            if method == "GET" and url.endswith("/pulls/20"):
+                return dict(owner_pr)
+            if method == "GET" and url.endswith("/pulls/21"):
+                return dict(fork_pr)
+            if method == "GET" and url.endswith("/pulls/22"):
+                return dict(bad_sha_pr)
+            if method == "GET" and url.endswith("/pulls/20/files?per_page=100&page=1"):
+                return [{"filename": "src/core.py"}]
+            if method == "GET" and url.endswith("/pulls/21/files?per_page=100&page=1"):
+                return [{"filename": "src/core.py"}]
+            if method == "GET" and url.endswith("/issues/20"):
+                return dict(owner_pr)
+            if method == "GET" and url.endswith("/issues/21"):
+                return dict(fork_pr)
+            if method == "GET" and url.endswith("/issues/10"):
+                return dict(issue_10)
+            if method in ("PATCH", "POST"):
+                mutations.append((method, url, payload))
+                return {"data": {"markPullRequestReadyForReview": {"pullRequest": {"id": "PR_node_20", "isDraft": False}}}}
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        cfg = ProjectConfig(
+            github_repo="owner/pub-repo",
+            rule0=Rule0RefConfig(enforce_public_pr_author_guard=True),
+            queue=QueueConfig(tracker_backend="github", area_labels={"area:core": ("src/**",)}),
+        )
+        tracker = GitHubTrackerBackend("owner/pub-repo", "tok", requester=_req)
+
+        # 1. retarget_pr: rejects fork PR #21 and bad-SHA PR #22 BEFORE any PATCH; allows owner PR #20 & explicit override #21
+        audit_rt = io.StringIO()
+        with self.assertRaises(WorkQueueError) as cm_rt:
+            queue.retarget_pr(
+                "owner/pub-repo", "tok", pr_number=21, base="integrate/train", cfg=cfg,
+                audit_log_stream=audit_rt, tracker=tracker,
+            )
+        self.assertIn("[PublicPrAuthorGuard]", str(cm_rt.exception))
+        self.assertEqual(mutations, [])
+        self.assertEqual(json.loads(audit_rt.getvalue().strip())["action"], "rejected")
+
+        with self.assertRaises(WorkQueueError):
+            queue.retarget_pr(
+                "owner/pub-repo", "tok", pr_number=22, base="integrate/train", cfg=cfg,
+                allow_external_prs=[22], tracker=tracker,
+            )
+        self.assertEqual(mutations, [])
+
+        rt_ok = queue.retarget_pr(
+            "owner/pub-repo", "tok", pr_number=20, base="integrate/train", cfg=cfg, tracker=tracker
+        )
+        self.assertTrue(rt_ok["changed"])
+        self.assertEqual(len(mutations), 1)
+        mutations.clear()
+
+        rt_ovr = queue.retarget_pr(
+            "owner/pub-repo", "tok", pr_number=21, base="integrate/train", cfg=cfg,
+            allow_external_prs=[21], audit_log_stream=io.StringIO(), tracker=tracker,
+        )
+        self.assertTrue(rt_ovr["changed"])
+        self.assertEqual(len(mutations), 1)
+        mutations.clear()
+
+        # 2. promote_pr: rejects fork PR #21 BEFORE GraphQL or PATCH; allows owner PR #20 & explicit override #21
+        with self.assertRaises(WorkQueueError) as cm_prom:
+            queue.promote_pr(
+                "owner/pub-repo", "tok", pr_number=21, validation_summary="ok", cfg=cfg,
+                audit_log_stream=io.StringIO(), tracker=tracker,
+            )
+        self.assertIn("[PublicPrAuthorGuard]", str(cm_prom.exception))
+        self.assertEqual(mutations, [])
+
+        prom_ok = queue.promote_pr(
+            "owner/pub-repo", "tok", pr_number=20, validation_summary="ok", cfg=cfg, tracker=tracker
+        )
+        self.assertTrue(prom_ok["promoted"])
+        self.assertTrue(any(m == "PATCH" for m, _u, _p in mutations))
+        mutations.clear()
+
+        # 3. label_pr: rejects fork PR #21 BEFORE label PATCH; allows owner PR #20 & explicit override #21
+        with self.assertRaises(WorkQueueError) as cm_lpr:
+            queue.label_pr(
+                "owner/pub-repo", cfg, "tok", pr_number=21, audit_log_stream=io.StringIO(), tracker=tracker
+            )
+        self.assertIn("[PublicPrAuthorGuard]", str(cm_lpr.exception))
+        self.assertEqual(mutations, [])
+
+        lpr_ok = queue.label_pr("owner/pub-repo", cfg, "tok", pr_number=20, tracker=tracker)
+        self.assertEqual(lpr_ok["added_labels"], ["area:core"])
+        mutations.clear()
+
+        # 4. sync_pr_issue_lifecycle on GitHub backend:
+        #    a) Missing pr_metadata and pr_number -> fails closed BEFORE mutating issue #10
+        with self.assertRaises(WorkQueueError) as cm_nometa:
+            sync_pr_issue_lifecycle(
+                tracker, pr_title="Closes #10", pr_body="", github_repo="owner/pub-repo", cfg=cfg
+            )
+        self.assertIn("[PublicPrAuthorGuard]", str(cm_nometa.exception))
+        self.assertEqual(mutations, [])
+
+        #    b) Fork PR webhook payload -> fails closed BEFORE mutating issue #10
+        with self.assertRaises(WorkQueueError) as cm_sync_fork:
+            sync_pr_issue_lifecycle(
+                tracker,
+                pr_title=fork_pr["title"],
+                pr_body=fork_pr["body"],
+                github_repo="owner/pub-repo",
+                cfg=cfg,
+                pr_metadata=fork_pr,
+                audit_log_stream=io.StringIO(),
+            )
+        self.assertIn("[PublicPrAuthorGuard]", str(cm_sync_fork.exception))
+        self.assertEqual(mutations, [])
+
+        #    c) Owner PR webhook payload -> updates issue #10 cleanly
+        sync_ok = sync_pr_issue_lifecycle(
+            tracker,
+            pr_title=owner_pr["title"],
+            pr_body=owner_pr["body"],
+            github_repo="owner/pub-repo",
+            cfg=cfg,
+            pr_metadata=owner_pr,
+        )
+        self.assertEqual(len(sync_ok["updated"]), 1)
+        self.assertEqual(sync_ok["updated"][0]["applied"], "pr-open:local")
+        mutations.clear()
+
+        #    d) Fork PR with explicit --allow-external-pr 21 -> succeeds; --allow-external-pr 99 -> still rejected!
+        with self.assertRaises(WorkQueueError):
+            sync_pr_issue_lifecycle(
+                tracker,
+                pr_title=fork_pr["title"],
+                pr_body=fork_pr["body"],
+                github_repo="owner/pub-repo",
+                cfg=cfg,
+                pr_metadata=fork_pr,
+                allow_external_prs=[99],
+                audit_log_stream=io.StringIO(),
+            )
+        self.assertEqual(mutations, [])
+
+        sync_ovr = sync_pr_issue_lifecycle(
+            tracker,
+            pr_title=fork_pr["title"],
+            pr_body=fork_pr["body"],
+            github_repo="owner/pub-repo",
+            cfg=cfg,
+            pr_number=21,
+            allow_external_prs=[21],
+            audit_log_stream=io.StringIO(),
+        )
+        self.assertEqual(len(sync_ovr["updated"]), 1)
+
+        # 5. CLI parser exposes --allow-external-pr on retarget-pr, promote, label-pr, and sync-pr-issues (+ --pr)
+        parser = queue.build_parser()
+        self.assertEqual(parser.parse_args(["retarget-pr", "21", "--base", "integrate/train", "--allow-external-pr", "21"]).allow_external_pr, [21])
+        self.assertEqual(parser.parse_args(["promote", "21", "--validation-summary", "ok", "--allow-external-pr", "21"]).allow_external_pr, [21])
+        self.assertEqual(parser.parse_args(["label-pr", "21", "--allow-external-pr", "21"]).allow_external_pr, [21])
+        a_sync = parser.parse_args(["sync-pr-issues", "--pr", "21", "--allow-external-pr", "21"])
+        self.assertEqual(a_sync.pr, 21)
+        self.assertEqual(a_sync.allow_external_pr, [21])
+
+        # 6. Hardened invariants from adversarial audit:
+        #    a) Caller repo mismatch against tracker.target_name fails closed
+        with self.assertRaises(WorkQueueError):
+            queue.retarget_pr(
+                "attacker/pub-repo", "tok", pr_number=20, base="integrate/train", cfg=cfg, tracker=tracker
+            )
+        #    b) REST payload omitting head.repo.full_name fails closed even if head.repo.owner matches
+        from poweruser.pr_guard import validate_pr_trust
+
+        trunc_rest = {
+            "number": 25,
+            "user": {"login": "owner"},
+            "head": {"sha": good_sha, "repo": {"owner": {"login": "owner"}}},
+        }
+        res_trunc = validate_pr_trust(trunc_rest, repo="owner/pub-repo", pr_number_hint=25)
+        self.assertFalse(res_trunc.trusted)
+        self.assertEqual(res_trunc.reason_code, "missing_cross_repo_metadata")
+        #    c) --allow-external-pr NEVER waives structurally corrupt metadata (missing author / missing number)
+        corrupt_author = {**owner_pr, "user": None}
+        res_corrupt = validate_pr_trust(
+            corrupt_author, repo="owner/pub-repo", allow_external_prs=[20], pr_number_hint=20
+        )
+        self.assertFalse(res_corrupt.trusted)
+        self.assertEqual(res_corrupt.reason_code, "missing_author")
+
+        missing_num = {k: v for k, v in fork_pr.items() if k != "number"}
+        res_missing_num = validate_pr_trust(
+            missing_num, repo="owner/pub-repo", allow_external_prs=[21], pr_number_hint=21
+        )
+        self.assertFalse(res_missing_num.trusted)
+        self.assertEqual(res_missing_num.reason_code, "missing_pr_number")
+        #    d) sync-pr-issues with --pr-body-file + GITHUB_EVENT_PATH loads pr_metadata on GitHub backend
+        with tempfile.TemporaryDirectory() as td:
+            ev_root = Path(td).resolve()
+            ev_file = ev_root / "event.json"
+            ev_file.write_text(json.dumps({"pull_request": owner_pr}), encoding="utf-8")
+            body_file = ev_root / "body.md"
+            body_file.write_text("Closes #10\n", encoding="utf-8")
+            from poweruser._queue_lifecycle import resolve_sync_pr_inputs_and_metadata
+
+            t_out, b_out, meta_out = resolve_sync_pr_inputs_and_metadata(
+                pr_body_file=str(body_file),
+                environ={"GITHUB_EVENT_PATH": str(ev_file)},
+                load_event_metadata_if_present=True,
+            )
+            self.assertEqual(b_out, "Closes #10\n")
+            self.assertIsNotNone(meta_out)
+            self.assertEqual(meta_out["number"], 20)
+            self.assertEqual(t_out, "")
+
+
 if __name__ == "__main__":
     unittest.main()
