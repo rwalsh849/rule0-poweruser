@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 (2027-01-02)
+
+Minor feature & hardening release adding the **ETH Zurich AGENTbench × `rule0` pilot ablation harness** with warm Docker container evaluation, `HumanPlanner` injection, and pre-release cold-audit hardening (`Refs rwalsh849/rule0#395`, PR #72, PR #73, PR #74).
+
+### Added & Hardened
+- **ETH Zurich AGENTbench × `rule0` Pilot Ablation Harness (`benchmarks/agentbench_pilot.py`, `benchmarks/README.md`, `tests/test_agentbench_pilot.py` — PR #72, PR #73, PR #74):**
+  - Added 3-arm (`NONE`, `HUMAN`, `RULE0_L1`) pilot ablation harness with HuggingFace dataset loader, zero-config `rule0` sandbox mount, held-out test isolation verifier, `HumanPlanner` guide injection, and warm Docker multi-arm patch grading.
+  - Hardened via Pre-Release Tier-2 Zero-Context Cold Audit (PR #74): added direct CLI `sys.path` bootstrap, Git worktree-safe `rev-parse --git-path info/exclude` with zero host `.git/config` mutation, `shlex.quote`-escaped `env_path_prefix` + comment-safe `{ ... } && { ... }` shell grouping, fail-closed repo regression scoring when `test_results.json` is missing/empty, multi-arm warm-container lifetime sizing with deterministic `--name` cleanup, `TimeoutExpired` handling, fail-closed `git reset --hard && git clean -fdx && git checkout -f` ordering, and dotfile-safe `removeprefix("./")` path normalization.
+
+### Upgrade Notes
+- **Drop-in minor release (`0.4.0` → `0.5.0`):** Zero breaking CLI, config, or workflow changes for existing `poweruser` repositories.
+- **Recommended companion trio:** `pip install -U "rule0==2.10.0" "rule0-sdid==0.20.0" "rule0-poweruser==0.5.0"`.
+
 ## 0.4.0 (2027-01-01)
 
 Minor security release adding a canonical fail-closed **Public-Repo PR Author, Same-Repo Head, and Head-SHA Guard** across rolling train and queue PR operations, aligned with `rule0 v2.9.0` (`#69`, PR #70).
