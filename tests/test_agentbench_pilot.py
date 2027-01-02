@@ -33,6 +33,7 @@ from benchmarks.agentbench_pilot import (
     strip_held_out_fields,
     validate_pilot_arm,
     verify_pilot_arm_isolation,
+    wrap_container_timeout,
 )
 from benchmarks.agentbench_pilot import main as pilot_main
 from benchmarks.sdid_ablation import AblationIsolationError
@@ -925,6 +926,89 @@ class TestScoringAndStatisticalAnalysis(unittest.TestCase):
                 any("HeldOutTestLeak" in e and ".hidden_tests/test_secret.py" in e for e in errs_prefixed),
                 errs_prefixed,
             )
+
+    def test_empty_repo_baseline_skipped_and_inside_container_timeout_enforced_78(self) -> None:
+        wrapped = wrap_container_timeout("python run_tests.py", 120.0)
+        self.assertIn("timeout -k 10 120 bash -lc", wrapped)
+        self.assertIn("python run_tests.py", wrapped)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            log_file = tmp_path / "empty_base.log"
+            fake_docker = tmp_path / "fake_docker.py"
+            fake_docker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"LOG = {str(log_file)!r}\n"
+                "args = sys.argv[1:]\n"
+                "with open(LOG, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(args) + '\\n')\n"
+                "if args[0] == 'run':\n"
+                "    print('cid_empty_base')\n"
+                "elif args[0] == 'exec':\n"
+                "    cmd = args[-1]\n"
+                "    if 'cat pr_test_results.json' in cmd:\n"
+                "        print(json.dumps({'test_fix': True}))\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+
+            # 1) Empty repo_test_after_pr_patch skips run_tests.py by default and records flag
+            task_empty = _make_sample_rows(1, 1)[0]
+            task_empty["repo_test_after_pr_patch"] = {}
+            res = evaluate_patches_in_warm_docker(
+                task_empty,
+                {"NONE": "diff_a", "RULE0_L1": "diff_b"},
+                docker_bin=str(fake_docker),
+                timeout_s=45.0,
+            )
+            for arm in ("NONE", "RULE0_L1"):
+                self.assertTrue(res[arm]["resolved"], res[arm])
+                self.assertTrue(res[arm].get("repo_test_skipped_empty_baseline"), res[arm])
+
+            recorded = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+            exec_cmds = [c[-1] for c in recorded if c[0] == "exec"]
+            self.assertFalse(any("run_tests.py" in c for c in exec_cmds), exec_cmds)
+            self.assertTrue(any("timeout -k 10 45 bash -lc" in c and "run_pr_tests.py" in c for c in exec_cmds))
+
+            # 2) force_empty_repo_baseline=True opts back in to running run_tests.py
+            log_file.write_text("", encoding="utf-8")
+            forced = evaluate_patches_in_warm_docker(
+                task_empty,
+                {"NONE": "diff_a"},
+                docker_bin=str(fake_docker),
+                timeout_s=45.0,
+                force_empty_repo_baseline=True,
+            )
+            self.assertTrue(forced["NONE"]["resolved"], forced["NONE"])
+            self.assertNotIn("repo_test_skipped_empty_baseline", forced["NONE"])
+            forced_cmds = [json.loads(ln)[-1] for ln in log_file.read_text(encoding="utf-8").splitlines() if json.loads(ln)[0] == "exec"]
+            self.assertTrue(any("timeout -k 10 45 bash -lc" in c and "run_tests.py" in c for c in forced_cmds))
+
+            # 3) Inside-container timeout exit code (124) fails closed with error='timeout_exceeded'
+            to_docker = tmp_path / "timeout_124_docker.py"
+            to_docker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[0] == 'run':\n"
+                "    print('cid_to124')\n"
+                "elif args[0] == 'exec':\n"
+                "    cmd = args[-1]\n"
+                "    if 'run_pr_tests.py' in cmd and 'cat >' not in cmd:\n"
+                "        sys.exit(124)\n",
+                encoding="utf-8",
+            )
+            to_docker.chmod(0o755)
+            to_res = evaluate_patches_in_warm_docker(
+                task_empty,
+                {"NONE": "diff_a"},
+                docker_bin=str(to_docker),
+                timeout_s=15.0,
+            )
+            self.assertFalse(to_res["NONE"]["docker_ok"])
+            self.assertEqual(to_res["NONE"]["error"], "timeout_exceeded")
+            self.assertTrue(to_res["NONE"]["patch_applied"])
 
 
 if __name__ == "__main__":
