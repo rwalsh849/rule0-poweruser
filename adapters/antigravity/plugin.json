@@ -1,7 +1,7 @@
 {
   "name": "rule0-poweruser",
   "displayName": "Rule 0 Poweruser",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Level-3 multi-worker SDLC orchestration (queue, rolling integration train, worktree teardown, bootstrap), Antigravity quota auditing, multi-model effort benchmarks, and continuous SQLite subagent telemetry & routing.",
   "suggestedPrompts": [
     "Route a subagent model for this task using poweruser route",

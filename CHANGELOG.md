@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 (2027-01-01)
+
+Minor security release adding a canonical fail-closed **Public-Repo PR Author, Same-Repo Head, and Head-SHA Guard** across rolling train and queue PR operations, aligned with `rule0 v2.9.0` (`#69`, PR #70).
+
+### Added & Hardened
+- **Canonical Fail-Closed PR Trust & TOCTOU Guard (`poweruser/pr_guard.py`, `poweruser/config.py`, `spec/schemas/poweruser_config.schema.json` — `#69`, PR #70):**
+  - Added `rule0.enforce_public_pr_author_guard` (`bool`, default `true`) and `rule0.trusted_pr_authors` (`tuple[str, ...]`, default `()`) with strict GitHub login validation.
+  - Added canonical fail-closed validation verifying `author.login`, `isCrossRepository == False`, `headRepositoryOwner.login == repo owner` (and REST `head.repo.full_name`), and 40-hex `headRefOid` on `PUBLIC` repositories.
+  - Added single-PR human opt-in `--allow-external-pr <N>` (never waiving corrupt metadata or SHA checks) and structured JSON `pr_trust_audit` logs on reject/skip/override.
+- **Train & Queue Enforcement with Head-SHA Pinning (`poweruser/train.py`, `poweruser/_queue_lifecycle.py`, `poweruser/_queue_watch.py`, `poweruser/queue.py`, `tests/test_train.py`, `tests/test_queue.py`, `tests/test_queue_watch.py` — `#69`, PR #70):**
+  - Enforced PR trust verification across `poweruser train`, `queue watch` (`_fetch_open_prs_for_train`), `retarget-pr`, `promote`, `label-pr`, and `sync-pr-issues`.
+  - Pinned `FETCH_HEAD` and `refs/heads/pr-<N>` against verified `headRefOid`, merged exact pinned commit SHAs to avoid tag shadowing, and pinned `gh pr merge` with `--match-head-commit <sha>` to close TOCTOU race windows.
+
+### Upgrade Notes
+- **New default-ON security behavior (`0.3.1` → `0.4.0`):** On `PUBLIC` GitHub repositories, `poweruser train` and queue PR commands now require PRs to be authored by the repository owner (`OWNER`) or accounts listed in `rule0.trusted_pr_authors`, originate from a same-repo head branch (`isCrossRepository == False`), and match their verified 40-hex `headRefOid`. Pass `--allow-external-pr <N>` to explicitly process a single human-reviewed external PR, or set `"rule0": {"enforce_public_pr_author_guard": false}` in `.agents/rule0.json` to opt out. Private/internal repositories are unaffected.
+- **Recommended companion trio:** `pip install -U "rule0==2.9.0" "rule0-sdid==0.19.0" "rule0-poweruser==0.4.0"`.
+
 ## 0.3.1 (2027-01-01)
 
 Drop-in patch release fixing `audit_send_back_count` transcript extraction, tightening S3 graduation finding accuracy (`taxonomy v1.2`), and adding Rust safety idiom coverage plus `--lang`, `--since`, and `--exclude-category` filters to `poweruser graduation-audit` (PR #67).
