@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from poweruser.pr_guard import normalize_github_login
+
 CONFIG_CANDIDATE_RELPATHS: tuple[str, ...] = (
     ".agents/poweruser.json",
     ".poweruser.json",
@@ -157,6 +159,8 @@ class Rule0RefConfig:
     use_ast_cache: bool = True
     enforce_public_issue_author_guard: bool = True
     trusted_issue_authors: tuple[str, ...] = ()
+    enforce_public_pr_author_guard: bool = True
+    trusted_pr_authors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -184,6 +188,20 @@ def _as_str_tuple(raw: Any, default: tuple[str, ...]) -> tuple[str, ...]:
     if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
         raise ConfigError(f"Expected list of strings, got {type(raw).__name__}")
     return tuple(x for x in raw if x.strip())
+
+
+def _as_trusted_authors_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ConfigError(f"{field_name} must be a list of GitHub logins, got {type(raw).__name__}")
+    out: list[str] = []
+    for item in raw:
+        cleaned = item.strip()
+        if not cleaned or not normalize_github_login(cleaned):
+            raise ConfigError(f"{field_name} contains invalid GitHub login: {item!r}")
+        out.append(cleaned)
+    return tuple(out)
 
 
 def _as_cmd_tuple(raw: Any) -> tuple[str, ...] | None:
@@ -419,6 +437,15 @@ def _parse_rule0_ref(raw: Mapping[str, Any]) -> Rule0RefConfig:
             True,
         ),
         trusted_issue_authors=_as_str_tuple(raw.get("trusted_issue_authors"), ()),
+        enforce_public_pr_author_guard=_require_bool(
+            raw.get("enforce_public_pr_author_guard"),
+            "rule0.enforce_public_pr_author_guard",
+            True,
+        ),
+        trusted_pr_authors=_as_trusted_authors_tuple(
+            raw.get("trusted_pr_authors"),
+            "rule0.trusted_pr_authors",
+        ),
     )
 
 

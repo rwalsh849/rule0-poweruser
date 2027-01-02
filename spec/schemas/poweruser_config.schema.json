@@ -6,6 +6,15 @@
     "schema_version": { "type": "string", "const": "1.0" },
     "repo_name": { "type": "string" },
     "github_repo": { "type": "string" },
+    "rule0": {
+      "type": "object",
+      "properties": {
+        "enforce_public_issue_author_guard": { "type": "boolean" },
+        "trusted_issue_authors": { "type": "array", "items": { "type": "string" } },
+        "enforce_public_pr_author_guard": { "type": "boolean" },
+        "trusted_pr_authors": { "type": "array", "items": { "type": "string" } }
+      }
+    },
     "queue": { "type": "object" },
     "train": { "type": "object" },
     "worktree": { "type": "object" },

@@ -9,7 +9,7 @@
       "depends_on": [],
       "forbidden_deps": ["queue_tracker", "train_worktree", "subagent_telemetry", "benchmarks", "cli_entrypoint"],
       "capabilities": ["CAP-001"],
-      "module_globs": ["poweruser/__init__.py", "poweruser/_compat.py", "poweruser/config.py", "poweruser/rule0_plugin.py"]
+      "module_globs": ["poweruser/__init__.py", "poweruser/_compat.py", "poweruser/config.py", "poweruser/pr_guard.py", "poweruser/rule0_plugin.py"]
     },
     {
       "id": "queue_tracker",

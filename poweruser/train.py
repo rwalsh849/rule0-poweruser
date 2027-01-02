@@ -35,6 +35,17 @@ if __package__ in (None, ""):
 
 from poweruser.config import ProjectConfig, load_config
 from poweruser._compat import PluginLoadError, resolve_plugin_spec_cli
+from poweruser.pr_guard import (
+    GH_PR_TRUST_JSON_FIELDS,
+    PR_GUARD_TAG,
+    PrTrustResult,
+    build_gh_pr_merge_command,
+    emit_pr_trust_audit_log,
+    is_valid_commit_sha,
+    normalize_allow_external_prs,
+    validate_pr_number,
+    validate_pr_trust,
+)
 
 def _is_default_branch_merge_subject(subject: str, default_ref: str) -> bool:
     names = {"main", "master"}
@@ -421,6 +432,124 @@ def _resolve_helper_script(repo_dir: Path, configured: Optional[str], default_si
     return sibling
 
 
+def _verify_pr_for_train(
+    runner: CommandRunner,
+    repo_dir: Path,
+    pr: int,
+    *,
+    repo_slug: str,
+    cfg: ProjectConfig,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
+) -> PrTrustResult:
+    """Fetch authoritative PR metadata via `gh pr view` and validate via canonical PublicPrAuthorGuard."""
+    try:
+        pr = validate_pr_number(pr)
+    except ValueError as exc:
+        raise TrainSweepError(
+            str(exc),
+            details={"stage": "pr_trust_guard", "failed_pr": pr, "repo": repo_slug},
+        ) from exc
+    pr_cmd = ["gh", "pr", "view", str(pr), "--repo", repo_slug, "--json", GH_PR_TRUST_JSON_FIELDS]
+    pr_res = runner(pr_cmd, repo_dir, None)
+    if pr_res.returncode != 0:
+        raise TrainSweepError(
+            f"{PR_GUARD_TAG} Failed to fetch authoritative PR #{pr} metadata via gh pr view: "
+            f"{_format_cmd_failure(pr_cmd, pr_res)}",
+            details={"stage": "pr_trust_guard", "failed_pr": pr, "repo": repo_slug},
+        )
+    try:
+        pr_data = json.loads(pr_res.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise TrainSweepError(
+            f"{PR_GUARD_TAG} Invalid JSON from `gh pr view {pr}` on `{repo_slug}`: {exc}",
+            details={"stage": "pr_trust_guard", "failed_pr": pr, "repo": repo_slug},
+        ) from exc
+    try:
+        trust = validate_pr_trust(
+            pr_data,
+            repo=repo_slug,
+            trusted_authors=cfg.rule0.trusted_pr_authors,
+            allow_external_prs=allow_external_prs,
+            enforce=cfg.rule0.enforce_public_pr_author_guard,
+            require_head_sha=True,
+            pr_number_hint=pr,
+        )
+    except ValueError as exc:
+        raise TrainSweepError(
+            str(exc),
+            details={"stage": "pr_trust_guard", "failed_pr": pr, "repo": repo_slug},
+        ) from exc
+    if not trust.trusted:
+        audit_rec = emit_pr_trust_audit_log(
+            trust,
+            context="train_sweep",
+            action="rejected",
+            stream=audit_log_stream,
+        )
+        raise TrainSweepError(
+            trust.reason,
+            details={
+                "stage": "pr_trust_guard",
+                "failed_pr": pr,
+                "repo": repo_slug,
+                "pr_trust_audit": audit_rec,
+            },
+        )
+    if trust.overridden:
+        emit_pr_trust_audit_log(
+            trust,
+            context="train_sweep",
+            action="override_allowed",
+            stream=audit_log_stream,
+        )
+    return trust
+
+
+def _verify_fetched_pr_head_sha(
+    runner: CommandRunner,
+    repo_dir: Path,
+    pr: int,
+    pr_branch: str,
+    expected_head_sha: str,
+) -> None:
+    """Pin `FETCH_HEAD` and `refs/heads/pr-<pr>` against verified `headRefOid` (TOCTOU guard)."""
+    if not is_valid_commit_sha(expected_head_sha):
+        raise TrainSweepError(
+            f"{PR_GUARD_TAG} Invalid expected_head_sha for PR #{pr}: {expected_head_sha!r}",
+            details={"failed_pr": pr, "stage": "verify-pr-head-sha"},
+        )
+    expected = expected_head_sha.strip().lower()
+    fetch_res = _run_checked(
+        runner,
+        ["git", "rev-parse", "--verify", "FETCH_HEAD"],
+        repo_dir,
+        details={"failed_pr": pr, "stage": "verify-pr-head-sha"},
+    )
+    branch_res = _run_checked(
+        runner,
+        ["git", "rev-parse", "--verify", f"refs/heads/{pr_branch}"],
+        repo_dir,
+        details={"failed_pr": pr, "stage": "verify-pr-head-sha"},
+    )
+    fetched_sha = fetch_res.stdout.strip().lower()
+    branch_sha = branch_res.stdout.strip().lower()
+    if fetched_sha != expected or branch_sha != expected:
+        runner(["git", "branch", "-D", pr_branch], repo_dir, None)
+        raise TrainSweepError(
+            f"{PR_GUARD_TAG} TOCTOU head-SHA mismatch for PR #{pr}: expected `{expected}`, "
+            f"fetched FETCH_HEAD=`{fetched_sha}` refs/heads/{pr_branch}=`{branch_sha}`; "
+            "refusing merge and validation.",
+            details={
+                "failed_pr": pr,
+                "stage": "verify-pr-head-sha",
+                "expected_head_sha": expected,
+                "fetched_sha": fetched_sha,
+                "pr_branch_sha": branch_sha,
+            },
+        )
+
+
 def _retarget_and_merge_pr(
     runner: CommandRunner,
     repo_dir: Path,
@@ -431,6 +560,8 @@ def _retarget_and_merge_pr(
     *,
     pr_refspec_template: str = "pull/{pr}/head",
     config_path: Optional[Path] = None,
+    expected_head_sha: Optional[str] = None,
+    allow_external_pr: bool = False,
 ) -> str:
     if queue_script is not None:
         if not queue_script.is_file():
@@ -442,6 +573,8 @@ def _retarget_and_merge_pr(
         if config_path is not None:
             retarget_cmd.extend(["--config", str(config_path)])
         retarget_cmd.extend(["retarget-pr", str(pr), "--base", base])
+        if allow_external_pr:
+            retarget_cmd.extend(["--allow-external-pr", str(pr)])
         _run_checked(
             runner,
             retarget_cmd,
@@ -460,7 +593,12 @@ def _retarget_and_merge_pr(
         repo_dir,
         details={"failed_pr": pr, "stage": "fetch-pr"},
     )
-    merge_res = runner(["git", "merge", "--no-ff", pr_branch, "-m", f"Merge PR #{pr} into {base}"], repo_dir, None)
+    if expected_head_sha is not None:
+        _verify_fetched_pr_head_sha(runner, repo_dir, pr, pr_branch, expected_head_sha)
+        merge_target = expected_head_sha.strip().lower()
+    else:
+        merge_target = f"refs/heads/{pr_branch}"
+    merge_res = runner(["git", "merge", "--no-ff", merge_target, "-m", f"Merge PR #{pr} into {base}"], repo_dir, None)
     if merge_res.returncode != 0:
         conflicted_files = _collect_conflicts_and_abort(runner, repo_dir)
         raise TrainSweepError(
@@ -822,6 +960,78 @@ def run_promotion_sdid_gate(
     }
 
 
+def merge_pr_verified(
+    pr_number: int,
+    *,
+    repo_dir: Optional[Path] = None,
+    config: Optional[ProjectConfig] = None,
+    repo_slug: Optional[str] = None,
+    merge_method: str = "merge",
+    delete_branch: bool = False,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
+    runner: CommandRunner = default_command_runner,
+) -> Dict[str, Any]:
+    """Verify PR trust and merge via `gh pr merge --match-head-commit <verified_headRefOid>`."""
+    try:
+        pr_number = validate_pr_number(pr_number)
+    except ValueError as exc:
+        raise TrainSweepError(str(exc), details={"stage": "pr_trust_guard", "failed_pr": pr_number}) from exc
+    resolved_repo = Path(repo_dir or ".").resolve()
+    cfg = config if config is not None else load_config(resolved_repo)
+    eff_repo = (
+        (repo_slug or "").strip()
+        or cfg.github_repo.strip()
+        or _infer_github_repo_from_origin(runner, resolved_repo)
+    )
+    if not eff_repo:
+        raise TrainSweepError(
+            f"{PR_GUARD_TAG} Cannot merge PR #{pr_number} without a GitHub repository slug.",
+            details={"stage": "pr_trust_guard", "failed_pr": pr_number},
+        )
+    trust = _verify_pr_for_train(
+        runner,
+        resolved_repo,
+        pr_number,
+        repo_slug=eff_repo,
+        cfg=cfg,
+        allow_external_prs=allow_external_prs,
+        audit_log_stream=audit_log_stream,
+    )
+    try:
+        merge_cmd = build_gh_pr_merge_command(
+            int(pr_number),
+            repo=eff_repo,
+            expected_head_sha=trust.head_sha,
+            merge_method=merge_method,
+            delete_branch=delete_branch,
+        )
+    except ValueError as exc:
+        raise TrainSweepError(
+            str(exc),
+            details={"stage": "gh_pr_merge", "failed_pr": pr_number, "repo": eff_repo},
+        ) from exc
+    _run_checked(
+        runner,
+        merge_cmd,
+        resolved_repo,
+        details={
+            "stage": "gh_pr_merge",
+            "failed_pr": pr_number,
+            "repo": eff_repo,
+            "expected_head_sha": trust.head_sha,
+        },
+    )
+    return {
+        "status": "merged",
+        "pr": int(pr_number),
+        "repo": eff_repo,
+        "head_sha": trust.head_sha,
+        "author": trust.author,
+        "command": merge_cmd,
+    }
+
+
 def run_sweep(
     *,
     prs: Sequence[int],
@@ -841,6 +1051,8 @@ def run_sweep(
     drift_cap_prs: Optional[int] = None,
     no_cache: bool = False,
     auto_select_tests: bool = False,
+    allow_external_prs: Sequence[int] = (),
+    audit_log_stream: Any = None,
     repo_dir: Optional[Path] = None,
     config: Optional[ProjectConfig] = None,
     python_exe: Optional[str] = None,
@@ -863,12 +1075,42 @@ def run_sweep(
         dry_run=dry_run,
         default_branch=cfg.worktree.default_branch,
     )
+    try:
+        allow_external_set = normalize_allow_external_prs(allow_external_prs)
+    except ValueError as exc:
+        raise TrainSweepError(str(exc), details={"stage": "pr_trust_guard"}) from exc
     py = python_exe or sys.executable
     queue_script = None if skip_retarget else _resolve_helper_script(
         resolved_repo, cfg.train.queue_script, "queue.py"
     )
 
     _ensure_clean_tree(runner, resolved_repo)
+
+    # Fail-closed PR ownership & headRefOid verification BEFORE any git fetch, retarget, merge, or validation
+    eff_repo = cfg.github_repo.strip() or _infer_github_repo_from_origin(runner, resolved_repo)
+    verified_pr_heads: Dict[int, str] = {}
+    if cfg.queue.tracker_backend == "github":
+        if not eff_repo:
+            if cfg.rule0.enforce_public_pr_author_guard:
+                raise TrainSweepError(
+                    f"{PR_GUARD_TAG} Cannot verify PR authorship, fork origin, or headRefOid without a "
+                    "GitHub repository slug (set `github_repo` in `.agents/rule0.json` or configure a "
+                    "github.com `origin` remote; or set `queue.tracker_backend` for non-GitHub forges).",
+                    details={"stage": "pr_trust_guard"},
+                )
+        else:
+            for pr in clean_prs:
+                trust = _verify_pr_for_train(
+                    runner,
+                    resolved_repo,
+                    pr,
+                    repo_slug=eff_repo,
+                    cfg=cfg,
+                    allow_external_prs=sorted(allow_external_set),
+                    audit_log_stream=audit_log_stream,
+                )
+                verified_pr_heads[pr] = trust.head_sha
+
     sync_info = _sync_origin_and_check_drift(
         runner,
         resolved_repo,
@@ -888,6 +1130,7 @@ def run_sweep(
             "base": clean_base,
             "merged_prs": [],
             "planned_prs": clean_prs,
+            "verified_pr_heads": {str(k): v for k, v in verified_pr_heads.items()},
             "train_sha": pre_sweep_sha,
             "prs_ahead_of_main": projected,
             "drift_cap_prs": int(eff_drift),
@@ -915,6 +1158,8 @@ def run_sweep(
                 queue_script,
                 pr_refspec_template=cfg.train.pr_refspec_template,
                 config_path=cfg.config_path,
+                expected_head_sha=verified_pr_heads.get(pr),
+                allow_external_pr=(pr in allow_external_set),
             )
             merged_prs.append(pr)
             _sync_submodules_if_present(
@@ -1004,6 +1249,7 @@ def run_sweep(
         "dry_run": False,
         "base": clean_base,
         "merged_prs": merged_prs,
+        "verified_pr_heads": {str(k): v for k, v in verified_pr_heads.items()},
         "train_sha": train_sha,
         "prs_ahead_of_main": prs_ahead_of_main,
         "drift_cap_prs": int(eff_drift),
@@ -1567,6 +1813,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--drift-cap-prs", type=int, default=None)
     parser.add_argument("--no-cache", action="store_true", help="Force a cold `rule0 guard --check --no-cache` sweep (bypasses HEAD^{tree} pass cache)")
     parser.add_argument("--auto-select-tests", action="store_true", help="Automatically select affected Python + non-Python asset tests via `rule0 select-tests`")
+    parser.add_argument(
+        "--allow-external-pr",
+        action="append",
+        type=int,
+        default=[],
+        help="Explicit single-PR human opt-in allowing an external or fork PR #<N> through PublicPrAuthorGuard (repeatable; never env-driven)",
+    )
     parser.add_argument("--repo-dir", default=".")
     parser.add_argument("--config", default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -1628,6 +1881,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 drift_cap_prs=args.drift_cap_prs,
                 no_cache=args.no_cache,
                 auto_select_tests=args.auto_select_tests,
+                allow_external_prs=args.allow_external_pr,
                 repo_dir=repo_path,
                 config=cfg,
             )
