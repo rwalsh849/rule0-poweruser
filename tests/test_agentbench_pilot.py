@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from benchmarks import agentbench_pilot as pilot_mod
 from benchmarks.agentbench_pilot import (
     AGENTBENCH_CORE_ARMS,
     DEFAULT_RULE0_MOUNT_SUBDIR,
     AgentbenchPilotError,
+    _add_git_local_exclude,
     analyze_agentbench_pilot,
     audit_patch_posthoc,
     build_arm_prompt,
@@ -506,7 +511,7 @@ class TestScoringAndStatisticalAnalysis(unittest.TestCase):
         )
         self.assertEqual(
             chained,
-            'export PATH="/opt/eval_venv/bin:$PATH" && source .venv/bin/activate && python run_tests.py',
+            '{\nexport PATH=/opt/eval_venv/bin:"$PATH"\n} && {\nsource .venv/bin/activate\n} && {\npython run_tests.py\n}',
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -557,6 +562,7 @@ class TestScoringAndStatisticalAnalysis(unittest.TestCase):
                 docker_bin=str(fake_docker),
                 platform="linux/amd64",
                 env_path_prefix="/opt/eval_venv/bin",
+                timeout_s=60.0,
             )
             self.assertEqual(sorted(res.keys()), ["HUMAN", "NONE", "RULE0_L1"])
             for arm_res in res.values():
@@ -566,11 +572,359 @@ class TestScoringAndStatisticalAnalysis(unittest.TestCase):
             run_calls = [c for c in recorded if c[0] == "run"]
             self.assertEqual(len(run_calls), 1)
             self.assertIn("--platform", run_calls[0])
+            self.assertIn("--name", run_calls[0])
+            # sleep_seconds sized for all 3 arms: 60 * (2*3 + 2) + 300 = 780
+            self.assertEqual(run_calls[0][-2:], ["sleep", "780"])
             exec_cmds = [c[-1] for c in recorded if c[0] == "exec"]
             # Setup chained once, repo_test_commands chained in single shell, 2 resets for 3 arms
-            self.assertTrue(any("source .venv/bin/activate && python run_tests.py" in c for c in exec_cmds))
-            reset_calls = [c for c in exec_cmds if "git clean -q -fd -e .venv" in c]
+            self.assertTrue(
+                any(
+                    "source .venv/bin/activate" in c and "python run_tests.py" in c
+                    for c in exec_cmds
+                )
+            )
+            reset_calls = [c for c in exec_cmds if "git clean -fdx -q -e .venv" in c]
             self.assertEqual(len(reset_calls), 2)
+            for rc_cmd in reset_calls:
+                self.assertLess(
+                    rc_cmd.index("git reset -q --hard"),
+                    rc_cmd.index("git clean -fdx -q -e .venv"),
+                )
+                self.assertLess(
+                    rc_cmd.index("git clean -fdx -q -e .venv"),
+                    rc_cmd.index("git checkout -f -q"),
+                )
+
+    def test_direct_cli_script_invocation_help_succeeds_without_pythonpath(self) -> None:
+        script_path = Path(__file__).resolve().parent.parent / "benchmarks" / "agentbench_pilot.py"
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, str(script_path), "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15.0,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("fetch-manifest", proc.stdout)
+        self.assertIn("evaluate-patch", proc.stdout)
+
+    def test_worktree_local_exclude_and_zero_host_git_config_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = tmp_path / "origin_repo"
+            base_sha = _init_temp_git_repo(repo_dir)
+            pkg_dir = _write_minimal_rule0_pkg(tmp_path / "pkg")
+            task = _make_sample_rows(1, 1)[0]
+            task["base_sha"] = base_sha
+
+            git_config_path = repo_dir / ".git" / "config"
+            config_before = git_config_path.read_text(encoding="utf-8")
+            # Remove .git/info to verify _add_git_local_exclude recreates parent dir cleanly
+            info_dir = repo_dir / ".git" / "info"
+            if info_dir.exists():
+                for child in info_dir.iterdir():
+                    child.unlink()
+                info_dir.rmdir()
+
+            r0_state = prepare_pilot_sandbox(
+                repo_dir,
+                task,
+                arm="RULE0_L1",
+                work_dir=tmp_path / "wt_r0_excl",
+                rule0_pkg_dir=pkg_dir,
+            )
+            r0_repo = Path(r0_state["sandbox_dir"])
+
+            # Zero mutation of host .git/config (core.hooksPath must never be written)
+            self.assertEqual(git_config_path.read_text(encoding="utf-8"), config_before)
+            hooks_check = subprocess.run(
+                ["git", "-C", str(repo_dir), "config", "--local", "--get", "core.hooksPath"],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertNotEqual(hooks_check.returncode, 0)
+
+            # Worktree exclude must actually hide .rule0_eval_runtime/ from git status
+            exclude_text = (repo_dir / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertIn(f"{DEFAULT_RULE0_MOUNT_SUBDIR}/", exclude_text)
+            status_out = subprocess.run(
+                ["git", "-C", str(r0_repo), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15.0,
+            ).stdout
+            self.assertNotIn(DEFAULT_RULE0_MOUNT_SUBDIR, status_out)
+
+            # Regular repo exclude also works and is idempotent
+            _add_git_local_exclude(repo_dir, ".custom_marker/")
+            _add_git_local_exclude(repo_dir, ".custom_marker/")
+            updated_exclude = (repo_dir / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertEqual(updated_exclude.splitlines().count(".custom_marker/"), 1)
+
+    def test_join_shell_commands_injection_safety_and_trailing_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pwn_marker = tmp_path / "pwned"
+            malicious_prefix = f"/opt/bin$(touch {pwn_marker}); touch {pwn_marker}"
+            script = join_shell_commands(
+                [
+                    "export PILOT_VAR=safe_value # trailing comment must not swallow next cmd",
+                    'printf "%s|%s" "$PATH" "$PILOT_VAR"',
+                ],
+                env_path_prefix=malicious_prefix,
+            )
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(pwn_marker.exists(), "Shell injection executed via env_path_prefix!")
+            self.assertTrue(proc.stdout.startswith(f"{malicious_prefix}:"), proc.stdout)
+            self.assertTrue(proc.stdout.endswith("|safe_value"), proc.stdout)
+
+            # Short-circuit semantics still hold when an earlier command fails
+            short_circuit = join_shell_commands(["false # comment", "echo should_not_print"])
+            sc_proc = subprocess.run(
+                ["bash", "-c", short_circuit],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertNotEqual(sc_proc.returncode, 0)
+            self.assertEqual(sc_proc.stdout.strip(), "")
+
+    def test_score_agentbench_fails_closed_on_empty_repo_results_when_baseline_nonempty(self) -> None:
+        baseline = {"tests/test_core.py::test_ok": True, "tests/test_xfail.py::test_old": False}
+        inst_ok = {"test_fix_1": True}
+
+        # Non-zero exit + empty test_results.json MUST fail closed
+        crashed = score_agentbench_test_results(
+            baseline,
+            {},
+            inst_ok,
+            run_repo_test=True,
+            repo_test_returncode=2,
+        )
+        self.assertFalse(crashed["repo_test_passed"])
+        self.assertFalse(crashed["resolved"])
+        self.assertIn("exit=2", crashed.get("repo_test_error", ""))
+
+        # Missing/None test_results.json with non-empty baseline MUST also fail closed
+        missing = score_agentbench_test_results(baseline, None, inst_ok, run_repo_test=True)
+        self.assertFalse(missing["repo_test_passed"])
+        self.assertFalse(missing["resolved"])
+        self.assertIn("missing_or_empty", missing.get("repo_test_error", ""))
+
+        # Empty baseline preserves passing semantics even with empty repo_test_after
+        no_baseline = score_agentbench_test_results({}, {}, inst_ok, run_repo_test=True)
+        self.assertTrue(no_baseline["repo_test_passed"])
+        self.assertTrue(no_baseline["resolved"])
+
+        # Legitimately produced test_results.json with non-zero pytest exit (from pre-existing xfail) passes
+        legit = score_agentbench_test_results(
+            baseline,
+            {"tests/test_core.py::test_ok": True, "tests/test_xfail.py::test_old": False},
+            inst_ok,
+            run_repo_test=True,
+            repo_test_returncode=1,
+        )
+        self.assertTrue(legit["repo_test_passed"])
+        self.assertTrue(legit["resolved"])
+        self.assertNotIn("repo_test_error", legit)
+
+    def test_warm_docker_fail_closed_repo_crash_reset_failure_timeout_and_cleanup(self) -> None:
+        task = _make_sample_rows(1, 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1) Repo test crashes (exit 2) without writing test_results.json -> fail closed
+            crash_docker = tmp_path / "crash_docker.py"
+            crash_docker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[0] == 'run':\n"
+                "    print('cid_crash')\n"
+                "elif args[0] == 'exec':\n"
+                "    cmd = args[-1]\n"
+                "    if 'python3 run_tests.py' in cmd:\n"
+                "        sys.exit(2)\n"
+                "    if 'cat test_results.json' in cmd:\n"
+                "        sys.exit(1)\n"
+                "    if 'cat pr_test_results.json' in cmd:\n"
+                "        print(json.dumps({'test_fix': True}))\n",
+                encoding="utf-8",
+            )
+            crash_docker.chmod(0o755)
+            crash_res = evaluate_patches_in_warm_docker(
+                task,
+                {"NONE": "diff_a"},
+                docker_bin=str(crash_docker),
+                timeout_s=30.0,
+            )
+            self.assertTrue(crash_res["NONE"]["docker_ok"])
+            self.assertFalse(crash_res["NONE"]["repo_test_passed"])
+            self.assertFalse(crash_res["NONE"]["resolved"])
+            self.assertIn("exit=2", crash_res["NONE"].get("repo_test_error", ""))
+
+            # 2) Reset failure on arm 2 fails closed and aborts arm 3 without contamination
+            log_file = tmp_path / "reset_fail.log"
+            reset_fail_docker = tmp_path / "reset_fail_docker.py"
+            reset_fail_docker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"LOG = {str(log_file)!r}\n"
+                "args = sys.argv[1:]\n"
+                "with open(LOG, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(args) + '\\n')\n"
+                "if args[0] == 'run':\n"
+                "    print('cid_reset_fail')\n"
+                "elif args[0] == 'exec':\n"
+                "    cmd = args[-1]\n"
+                "    if 'git clean -fdx -q -e .venv' in cmd:\n"
+                "        print('permission denied', file=sys.stderr)\n"
+                "        sys.exit(128)\n"
+                "    if 'cat test_results.json' in cmd:\n"
+                "        print(json.dumps({'tests/test_core.py::test_ok': True}))\n"
+                "    elif 'cat pr_test_results.json' in cmd:\n"
+                "        print(json.dumps({'test_fix': True}))\n",
+                encoding="utf-8",
+            )
+            reset_fail_docker.chmod(0o755)
+            rf_res = evaluate_patches_in_warm_docker(
+                task,
+                {"NONE": "diff_a", "HUMAN": "diff_b", "RULE0_L1": "diff_c"},
+                docker_bin=str(reset_fail_docker),
+                timeout_s=30.0,
+            )
+            self.assertTrue(rf_res["NONE"]["resolved"])
+            self.assertFalse(rf_res["HUMAN"]["docker_ok"])
+            self.assertIn("container_reset_failed", rf_res["HUMAN"]["error"])
+            self.assertFalse(rf_res["RULE0_L1"]["docker_ok"])
+            self.assertIn("container_reset_failed", rf_res["RULE0_L1"]["error"])
+            recorded = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+            apply_calls = [c for c in recorded if c[0] == "exec" and "git apply" in c[-1]]
+            self.assertEqual(len(apply_calls), 1)
+            rm_calls = [c for c in recorded if c[:2] == ["rm", "-f"]]
+            self.assertEqual(len(rm_calls), 1)
+
+            # 3) TimeoutExpired in arm 1 records docker_ok=False, error='timeout_exceeded' while arm 2 still grades
+            orig_exec = pilot_mod._docker_exec
+            call_state = {"timed_out": False}
+
+            def _flaky_exec(
+                docker_bin: str,
+                container_id: str,
+                cmd: str,
+                *,
+                stdin_text: str | None = None,
+                timeout_s: float = 600.0,
+            ) -> subprocess.CompletedProcess[str]:
+                if "python3 run_tests.py" in cmd and not call_state["timed_out"]:
+                    call_state["timed_out"] = True
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_s)
+                return orig_exec(
+                    docker_bin,
+                    container_id,
+                    cmd,
+                    stdin_text=stdin_text,
+                    timeout_s=timeout_s,
+                )
+
+            ok_docker = tmp_path / "ok_docker.py"
+            ok_docker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[0] == 'run':\n"
+                "    print('cid_timeout_test')\n"
+                "elif args[0] == 'exec':\n"
+                "    cmd = args[-1]\n"
+                "    if 'cat test_results.json' in cmd:\n"
+                "        print(json.dumps({'tests/test_core.py::test_ok': True}))\n"
+                "    elif 'cat pr_test_results.json' in cmd:\n"
+                "        print(json.dumps({'test_fix': True}))\n",
+                encoding="utf-8",
+            )
+            ok_docker.chmod(0o755)
+            with mock.patch.object(pilot_mod, "_docker_exec", side_effect=_flaky_exec):
+                t_res = evaluate_patches_in_warm_docker(
+                    task,
+                    {"NONE": "diff_a", "HUMAN": "diff_b"},
+                    docker_bin=str(ok_docker),
+                    timeout_s=30.0,
+                )
+            self.assertFalse(t_res["NONE"]["docker_ok"])
+            self.assertEqual(t_res["NONE"]["error"], "timeout_exceeded")
+            self.assertTrue(t_res["HUMAN"]["docker_ok"])
+            self.assertTrue(t_res["HUMAN"]["resolved"])
+
+            # 4) TimeoutExpired on docker run still cleans up deterministic container_name
+            cleanup_log = tmp_path / "cleanup.log"
+            cleanup_docker = tmp_path / "cleanup_docker.py"
+            cleanup_docker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"LOG = {str(cleanup_log)!r}\n"
+                "with open(LOG, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            cleanup_docker.chmod(0o755)
+            with mock.patch.object(
+                pilot_mod,
+                "_docker_start_container",
+                side_effect=subprocess.TimeoutExpired(cmd="docker run", timeout=120.0),
+            ):
+                start_to_res = evaluate_patches_in_warm_docker(
+                    task,
+                    {"NONE": "diff_a"},
+                    docker_bin=str(cleanup_docker),
+                    timeout_s=30.0,
+                )
+            self.assertFalse(start_to_res["NONE"]["docker_ok"])
+            self.assertEqual(start_to_res["NONE"]["error"], "timeout_exceeded")
+            cleanup_calls = [
+                json.loads(ln)
+                for ln in cleanup_log.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(cleanup_calls), 1)
+            self.assertEqual(cleanup_calls[0][:2], ["rm", "-f"])
+            self.assertTrue(cleanup_calls[0][2].startswith("r0-ab-"))
+
+    def test_verify_isolation_preserves_dotfile_held_out_test_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp) / "sandbox"
+            (sandbox / ".hidden_tests").mkdir(parents=True)
+            (sandbox / ".hidden_tests" / "test_secret.py").write_text("assert True\n", encoding="utf-8")
+            errs_bare = verify_pilot_arm_isolation(
+                sandbox,
+                arm="NONE",
+                held_out_test_files=[".hidden_tests/test_secret.py"],
+            )
+            errs_prefixed = verify_pilot_arm_isolation(
+                sandbox,
+                arm="NONE",
+                held_out_test_files=["./.hidden_tests/test_secret.py"],
+            )
+            self.assertTrue(
+                any("HeldOutTestLeak" in e and ".hidden_tests/test_secret.py" in e for e in errs_bare),
+                errs_bare,
+            )
+            self.assertTrue(
+                any("HeldOutTestLeak" in e and ".hidden_tests/test_secret.py" in e for e in errs_prefixed),
+                errs_prefixed,
+            )
 
 
 if __name__ == "__main__":
