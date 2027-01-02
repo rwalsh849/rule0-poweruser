@@ -672,6 +672,7 @@ def prepare_pilot_sandbox(
     rule0_pkg_dir: Path | None = None,
     mount_subdir: str = DEFAULT_RULE0_MOUNT_SUBDIR,
     include_mutate_diff: bool = False,
+    human_plan_content: str | None = None,
 ) -> dict[str, Any]:
     """Create an isolated detached worktree sandbox for `(task, arm)` and verify zero leakage fail-closed."""
     norm_arm = validate_pilot_arm(arm)
@@ -696,6 +697,11 @@ def prepare_pilot_sandbox(
     stripped_info: dict[str, Any] = {"removed": [], "removed_count": 0}
     if norm_arm in AGENTBENCH_CONTEXT_STRIPPED_ARMS:
         stripped_info = strip_agents_context_in_dir(sandbox_dir)
+    elif human_plan_content is not None:
+        stripped_info = strip_agents_context_in_dir(sandbox_dir)
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            (sandbox_dir / doc_name).write_text(human_plan_content, encoding="utf-8")
+            _add_git_local_exclude(sandbox_dir, doc_name)
 
     mount_info: dict[str, Any] | None = None
     if norm_arm in AGENTBENCH_RULE0_ENABLED_ARMS:
@@ -1137,36 +1143,60 @@ def _read_docker_json_dict(
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _run_docker_grading_steps(
+def join_shell_commands(
+    commands: Sequence[str],
+    *,
+    env_path_prefix: str | None = None,
+) -> str:
+    """Join multi-step shell commands into one script so `source .venv/bin/activate` persists."""
+    cleaned = [str(c).strip() for c in commands if str(c).strip()]
+    if env_path_prefix:
+        cleaned.insert(0, f'export PATH="{env_path_prefix}:$PATH"')
+    return " && ".join(cleaned)
+
+
+def _docker_start_container(
+    docker_bin: str,
+    image: str,
+    *,
+    platform: str | None,
+    sleep_seconds: int,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [docker_bin, "run", "-d", "--rm"]
+    if platform:
+        cmd.extend(["--platform", platform])
+    cmd.extend([image, "sleep", str(sleep_seconds)])
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120.0,
+        check=False,
+    )
+
+
+def _grade_single_patch_in_container(
     norm_task: Mapping[str, Any],
     patch_diff: str,
     *,
     docker_bin: str,
     container_id: str,
     run_repo_test: bool,
+    env_path_prefix: str | None,
+    reset_before_apply: bool,
     timeout_s: float,
 ) -> dict[str, Any]:
-    for setup_step in [
-        f"git checkout {shlex.quote(norm_task['base_sha'])}",
-        "git reset --hard",
-        *norm_task["setup_commands"],
-    ]:
-        proc = _docker_exec(
-            docker_bin,
-            container_id,
-            setup_step,
-            timeout_s=min(timeout_s, 600.0),
+    if reset_before_apply:
+        reset_cmd = join_shell_commands(
+            [
+                f"git checkout -q {shlex.quote(norm_task['base_sha'])}",
+                "git reset -q --hard",
+                "git clean -q -fd -e .venv",
+            ]
         )
-        if proc.returncode != 0:
-            return {
-                "instance_id": norm_task["instance_id"],
-                "docker_ok": False,
-                "error": f"Setup step failed ({setup_step}): {(proc.stderr or proc.stdout).strip()}",
-                "resolved": False,
-                "instance_test_passed": False,
-                "repo_test_passed": False,
-                "repo_regression_count": 0,
-            }
+        _docker_exec(docker_bin, container_id, reset_cmd, timeout_s=60.0)
 
     apply_proc = _docker_exec(
         docker_bin,
@@ -1196,8 +1226,11 @@ def _run_docker_grading_steps(
             stdin_text=norm_task["repo_test_runner"],
             timeout_s=30.0,
         )
-        for cmd in norm_task["repo_test_commands"]:
-            _docker_exec(docker_bin, container_id, cmd, timeout_s=timeout_s)
+        repo_cmd = join_shell_commands(
+            norm_task["repo_test_commands"],
+            env_path_prefix=env_path_prefix,
+        )
+        _docker_exec(docker_bin, container_id, repo_cmd, timeout_s=timeout_s)
         repo_test_after = _read_docker_json_dict(docker_bin, container_id, "test_results.json")
 
     for fname, content in zip(
@@ -1216,8 +1249,12 @@ def _run_docker_grading_steps(
         stdin_text=norm_task["test_file_runner"],
         timeout_s=30.0,
     )
-    for cmd in norm_task["test_commands"]:
-        _docker_exec(docker_bin, container_id, cmd, timeout_s=timeout_s)
+    inst_cmd = join_shell_commands(
+        norm_task["test_commands"],
+        env_path_prefix=env_path_prefix,
+    )
+    if inst_cmd:
+        _docker_exec(docker_bin, container_id, inst_cmd, timeout_s=timeout_s)
 
     instance_results = _read_docker_json_dict(docker_bin, container_id, "pr_test_results.json")
     scored = score_agentbench_test_results(
@@ -1234,49 +1271,89 @@ def _run_docker_grading_steps(
     }
 
 
-def evaluate_patch_in_docker(
+def evaluate_patches_in_warm_docker(
     task: Mapping[str, Any],
-    patch_diff: str,
+    patches_by_arm: Mapping[str, str],
     *,
     run_repo_test: bool = True,
     docker_bin: str = "docker",
+    platform: str | None = None,
+    setup_override: Sequence[str] | None = None,
+    env_path_prefix: str | None = None,
     timeout_s: float = 1800.0,
-) -> dict[str, Any]:
-    """Replay ETH Zurich AGENTbench grading inside the task's Docker image."""
+) -> dict[str, dict[str, Any]]:
+    """Install task dependencies once in one warm Docker container and grade all arms cleanly."""
     norm_task = normalize_agentbench_row(task)
-    image = norm_task["docker_image"]
-
-    start_proc = subprocess.run(
-        [docker_bin, "run", "-d", "--rm", image, "sleep", str(int(timeout_s) + 60)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120.0,
-        check=False,
+    start_proc = _docker_start_container(
+        docker_bin,
+        norm_task["docker_image"],
+        platform=platform,
+        sleep_seconds=int(timeout_s) + 60,
     )
     if start_proc.returncode != 0 or not start_proc.stdout.strip():
+        err_msg = (start_proc.stderr or start_proc.stdout).strip() or (
+            f"docker run failed (exit={start_proc.returncode})"
+        )
         return {
-            "instance_id": norm_task["instance_id"],
-            "docker_ok": False,
-            "error": (start_proc.stderr or start_proc.stdout).strip()
-            or f"docker run failed (exit={start_proc.returncode})",
-            "resolved": False,
-            "instance_test_passed": False,
-            "repo_test_passed": False,
-            "repo_regression_count": 0,
+            arm: {
+                "instance_id": norm_task["instance_id"],
+                "docker_ok": False,
+                "error": err_msg,
+                "resolved": False,
+                "instance_test_passed": False,
+                "repo_test_passed": False,
+                "repo_regression_count": 0,
+            }
+            for arm in patches_by_arm
         }
 
     container_id = start_proc.stdout.strip().splitlines()[0].strip()
     try:
-        return _run_docker_grading_steps(
-            norm_task,
-            patch_diff,
-            docker_bin=docker_bin,
-            container_id=container_id,
-            run_repo_test=run_repo_test,
-            timeout_s=timeout_s,
+        setup_cmds = (
+            list(setup_override) if setup_override is not None else list(norm_task["setup_commands"])
         )
+        setup_script = join_shell_commands(
+            [
+                f"git checkout {shlex.quote(norm_task['base_sha'])}",
+                "git reset --hard",
+                *setup_cmds,
+            ],
+            env_path_prefix=env_path_prefix,
+        )
+        proc = _docker_exec(
+            docker_bin,
+            container_id,
+            setup_script,
+            timeout_s=min(timeout_s, 900.0),
+        )
+        if proc.returncode != 0:
+            err_msg = f"Setup failed: {(proc.stderr or proc.stdout).strip()}"
+            return {
+                arm: {
+                    "instance_id": norm_task["instance_id"],
+                    "docker_ok": False,
+                    "error": err_msg,
+                    "resolved": False,
+                    "instance_test_passed": False,
+                    "repo_test_passed": False,
+                    "repo_regression_count": 0,
+                }
+                for arm in patches_by_arm
+            }
+
+        out: dict[str, dict[str, Any]] = {}
+        for idx, (arm, patch_diff) in enumerate(patches_by_arm.items()):
+            out[arm] = _grade_single_patch_in_container(
+                norm_task,
+                patch_diff,
+                docker_bin=docker_bin,
+                container_id=container_id,
+                run_repo_test=run_repo_test,
+                env_path_prefix=env_path_prefix,
+                reset_before_apply=(idx > 0),
+                timeout_s=timeout_s,
+            )
+        return out
     finally:
         subprocess.run(
             [docker_bin, "rm", "-f", container_id],
@@ -1285,6 +1362,31 @@ def evaluate_patch_in_docker(
             timeout=30.0,
             check=False,
         )
+
+
+def evaluate_patch_in_docker(
+    task: Mapping[str, Any],
+    patch_diff: str,
+    *,
+    run_repo_test: bool = True,
+    docker_bin: str = "docker",
+    platform: str | None = None,
+    setup_override: Sequence[str] | None = None,
+    env_path_prefix: str | None = None,
+    timeout_s: float = 1800.0,
+) -> dict[str, Any]:
+    """Replay ETH Zurich AGENTbench grading inside the task's Docker image."""
+    results = evaluate_patches_in_warm_docker(
+        task,
+        {"single": patch_diff},
+        run_repo_test=run_repo_test,
+        docker_bin=docker_bin,
+        platform=platform,
+        setup_override=setup_override,
+        env_path_prefix=env_path_prefix,
+        timeout_s=timeout_s,
+    )
+    return results["single"]
 
 
 # ---------------------------------------------------------------------------

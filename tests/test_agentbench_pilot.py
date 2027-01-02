@@ -15,6 +15,8 @@ from benchmarks.agentbench_pilot import (
     analyze_agentbench_pilot,
     audit_patch_posthoc,
     build_arm_prompt,
+    evaluate_patches_in_warm_docker,
+    join_shell_commands,
     load_agentbench_rows,
     mount_zero_config_rule0,
     normalize_agentbench_row,
@@ -496,6 +498,79 @@ class TestScoringAndStatisticalAnalysis(unittest.TestCase):
         # Negative test: duplicate (instance_id, arm) fails closed
         with self.assertRaises(AgentbenchPilotError):
             analyze_agentbench_pilot([*runs, runs[0]])
+
+    def test_shell_command_chaining_human_plan_injection_and_warm_docker_multi_arm(self) -> None:
+        chained = join_shell_commands(
+            ["source .venv/bin/activate", "python run_tests.py"],
+            env_path_prefix="/opt/eval_venv/bin",
+        )
+        self.assertEqual(
+            chained,
+            'export PATH="/opt/eval_venv/bin:$PATH" && source .venv/bin/activate && python run_tests.py',
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = tmp_path / "origin_repo"
+            base_sha = _init_temp_git_repo(repo_dir)
+            task = _make_sample_rows(1, 1)[0]
+            task["base_sha"] = base_sha
+
+            # HUMAN arm with injected historical developer AGENTS.md keeps git diff clean
+            human_state = prepare_pilot_sandbox(
+                repo_dir,
+                task,
+                arm="HUMAN",
+                work_dir=tmp_path / "wt_human_injected",
+                human_plan_content="# Injected Historical AGENTS Guide\n",
+            )
+            human_repo = Path(human_state["sandbox_dir"])
+            self.assertIn("Injected Historical", (human_repo / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertIn("Injected Historical", (human_repo / "CLAUDE.md").read_text(encoding="utf-8"))
+            self.assertEqual(verify_pilot_arm_isolation(human_repo, arm="HUMAN"), [])
+
+            # Warm-container multi-arm grading runs setup once and resets between arms
+            log_file = tmp_path / "docker_calls.log"
+            fake_docker = tmp_path / "fake_docker.py"
+            fake_docker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"LOG = {str(log_file)!r}\n"
+                "args = sys.argv[1:]\n"
+                "with open(LOG, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(args) + '\\n')\n"
+                "if args[0] == 'run':\n"
+                "    print('cid_warm_123')\n"
+                "elif args[0] == 'exec':\n"
+                "    cmd = args[-1]\n"
+                "    if 'cat test_results.json' in cmd:\n"
+                "        print(json.dumps({'tests/test_core.py::test_ok': True}))\n"
+                "    elif 'cat pr_test_results.json' in cmd:\n"
+                "        print(json.dumps({'test_fix': True}))\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+            task["repo_test_commands"] = ["source .venv/bin/activate", "python run_tests.py"]
+            res = evaluate_patches_in_warm_docker(
+                task,
+                {"NONE": "diff_a", "HUMAN": "diff_b", "RULE0_L1": "diff_c"},
+                docker_bin=str(fake_docker),
+                platform="linux/amd64",
+                env_path_prefix="/opt/eval_venv/bin",
+            )
+            self.assertEqual(sorted(res.keys()), ["HUMAN", "NONE", "RULE0_L1"])
+            for arm_res in res.values():
+                self.assertTrue(arm_res["resolved"], arm_res)
+
+            recorded = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+            run_calls = [c for c in recorded if c[0] == "run"]
+            self.assertEqual(len(run_calls), 1)
+            self.assertIn("--platform", run_calls[0])
+            exec_cmds = [c[-1] for c in recorded if c[0] == "exec"]
+            # Setup chained once, repo_test_commands chained in single shell, 2 resets for 3 arms
+            self.assertTrue(any("source .venv/bin/activate && python run_tests.py" in c for c in exec_cmds))
+            reset_calls = [c for c in exec_cmds if "git clean -q -fd -e .venv" in c]
+            self.assertEqual(len(reset_calls), 2)
 
 
 if __name__ == "__main__":
