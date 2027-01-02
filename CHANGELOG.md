@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.1 (2027-01-02)
+
+Drop-in patch release hardening the ETH Zurich AGENTbench warm Docker grader against empty repo baselines and orphaned child processes on timeout (`#78`, PR #79, `Refs rwalsh849/rule0#395`).
+
+### Fixed
+- **Empty-Baseline Repo Suite Skipping & Inside-Container Timeout Enforcement (`benchmarks/agentbench_pilot.py`, `tests/test_agentbench_pilot.py` — `#78`, PR #79):**
+  - `_grade_single_patch_in_container()` now skips executing `repo_test_commands` automatically when `repo_test_after_pr_patch` is empty (`{}`), recording `"repo_test_skipped_empty_baseline": True` (with opt-in `force_empty_repo_baseline: bool = False`).
+  - Added `wrap_container_timeout(cmd, timeout_s)` wrapping container `setup_script`, `repo_test_commands`, and `test_commands` with inside-container `timeout -k 10 <limit> bash -lc <quoted_cmd>` (falling back cleanly if `timeout` is absent) plus `+20s` host grace, treating exit codes `124`/`137` as fail-closed `timeout_exceeded` so timed-out runs never leave orphaned `pytest` processes inside warm multi-arm containers.
+
+### Upgrade Notes
+- **Drop-in patch release (`0.5.0` → `0.5.1`):** Zero breaking CLI, config, or workflow changes for existing `poweruser` repositories.
+- **Recommended companion trio:** `pip install -U "rule0==2.10.0" "rule0-sdid==0.20.0" "rule0-poweruser==0.5.1"`.
+
 ## 0.5.0 (2027-01-02)
 
 Minor feature & hardening release adding the **ETH Zurich AGENTbench × `rule0` pilot ablation harness** with warm Docker container evaluation, `HumanPlanner` injection, and pre-release cold-audit hardening (`Refs rwalsh849/rule0#395`, PR #72, PR #73, PR #74).
